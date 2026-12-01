@@ -1,4 +1,4 @@
-# SwarmOps — Infrastructure AI Assistant & Incident Management Platform
+# Google Gemini Hackathon — Infrastructure AI Assistant & Incident Management Platform
 
 ![Docker Compose](https://img.shields.io/badge/Docker%20Compose-v3.8+-2496ED?logo=docker&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-009688?logo=fastapi&logoColor=white)
