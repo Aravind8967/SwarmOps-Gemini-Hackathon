@@ -148,12 +148,16 @@ The PostgreSQL database (`incident_db`) is organized into three clean schemas:
 
 ## Project working images
 
-![alt text](Images/1.png) 
+![alt text](Images/hld.jpg)
 
-![alt text](Images/2.png) 
+![alt text](Images/LLD.png)
 
-![alt text](Images/3.png) 
+![alt text](Images/1.png)
 
-![alt text](Images/4.png) 
+![alt text](Images/2.png)
+
+![alt text](Images/3.png)
+
+![alt text](Images/4.png)
 
 ![alt text](Images/5.png)
