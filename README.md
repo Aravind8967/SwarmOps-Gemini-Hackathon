@@ -1,11 +1,5 @@
 # Google Gemini Hackathon — Infrastructure AI Assistant & Incident Management Platform
 
-![Docker Compose](https://img.shields.io/badge/Docker%20Compose-v3.8+-2496ED?logo=docker&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-009688?logo=fastapi&logoColor=white)
-![React](https://img.shields.io/badge/React-18+-61DAFB?logo=react&logoColor=black)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2B%20pgvector-4169E1?logo=postgresql&logoColor=white)
-![Ollama](https://img.shields.io/badge/Ollama-LLM%20%2B%20Embeddings-FF6F00?logo=ollama&logoColor=white)
-
 SwarmOps is a enterprise-grade **AI-powered Infrastructure Assistant and Incident Operations Platform** designed for SREs, DevOps engineers, and IT Infrastructure teams. 
 
 ---
@@ -41,9 +35,6 @@ SwarmOps solves this by providing a unified **Hybrid AI Search Platform**:
 
 ## 🏗️ Architecture & Microservices
 
-![alt text](Images/hld.jpg)
-
-![alt text](Images/LLD.png)
 
 ```
                      ┌─────────────────────────────────────────┐
@@ -145,19 +136,3 @@ The PostgreSQL database (`incident_db`) is organized into three clean schemas:
 - `incident`: Infrastructure incident records (`incident.incidents`), indexed by `category`, `service`, `state`, `criticality`, `assignment_group`, and `embedding` (using `pgvector`).
 
 ---
-
-## Project working images
-
-![alt text](Images/hld.jpg)
-
-![alt text](Images/LLD.png)
-
-![alt text](Images/1.png)
-
-![alt text](Images/2.png)
-
-![alt text](Images/3.png)
-
-![alt text](Images/4.png)
-
-![alt text](Images/5.png)
