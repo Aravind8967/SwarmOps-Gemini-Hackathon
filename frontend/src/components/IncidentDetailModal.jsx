@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X, Bot, Calendar, User, Tag, AlertTriangle, CheckCircle2, Clock } from 'lucide-react';
+import { X, Bot, Tag } from 'lucide-react';
 
 export default function IncidentDetailModal({ incidentId, onClose, onAskAI }) {
   const [incident, setIncident] = useState(null);

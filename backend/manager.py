@@ -16,6 +16,7 @@ class Manager:
     """Text-chat router backed by Vertex AI Gemini (asia-south1), zero local LLMs."""
 
     def classify_query(self, user_question, history):
+        """Route a user question to SQL, VECTOR, FOLLOW_UP, GENERAL, or INVALID."""
         conversation_context = "".join(
             f"{message['role'].upper()}: {message['content']}\n" for message in history
         )
@@ -53,6 +54,7 @@ class Manager:
             return "GENERAL"
 
     def rewrite_follow_up(self, question, history):
+        """Resolve pronouns and implicit references into a standalone query using chat history."""
         conversation_context = "".join(
             f"{message['role'].upper()}: {message['content']}\n" for message in history
         )
@@ -76,6 +78,7 @@ class Manager:
             return question
 
     def follow_up(self, question, history):
+        """Rewrite a contextual follow-up question and dispatch it to SQL, KB vector search, or general chat."""
         standalone_q = self.rewrite_follow_up(question, history)
         sub_route = self.classify_query(standalone_q, [])
         if (
@@ -95,6 +98,7 @@ class Manager:
         return self.draft_answer(standalone_q, raw_result)
 
     def general(self, question):
+        """Answer general SRE/DevOps questions directly using Gemini 3.5 Flash."""
         try:
             return generate_text(
                 prompt=question,
@@ -110,6 +114,7 @@ class Manager:
             return f"Error contacting Vertex AI Gemini: {e}"
 
     def draft_answer(self, question, raw_result):
+        """Synthesize a concise, grounded Markdown response strictly from retrieved database/KB rows."""
         if not raw_result:
             return "No relevant incident or SOP data found in the database matching your query."
         try:
@@ -129,6 +134,7 @@ class Manager:
             return f"Error drafting answer: {e}"
 
     def chat(self, user_id, question):
+        """Classify, execute, persist, and return (answer, route) for a text chat turn."""
         history = conversation.get_last_messages(user_id, limit=5)
         route = self.classify_query(question, history)
 

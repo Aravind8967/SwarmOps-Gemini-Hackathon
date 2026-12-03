@@ -33,20 +33,25 @@ Core Rules:
 
 
 class VoiceTurnState:
+    """Tracks per-turn timing and barge-in counts to compute first-audio latency_ms."""
+
     def __init__(self) -> None:
         self.last_user_activity_ts: Optional[float] = None
         self.turn_first_audio_emitted: bool = False
         self.barge_in_count: int = 0
 
     def mark_user_input(self) -> None:
+        """Record timestamp of latest incoming audio chunk before the model's first audio reply."""
         if not self.turn_first_audio_emitted:
             self.last_user_activity_ts = time.perf_counter()
 
     def mark_tool_done(self) -> None:
+        """Reset turn timer after tool execution completes so latency measures synthesis time."""
         self.last_user_activity_ts = time.perf_counter()
         self.turn_first_audio_emitted = False
 
     def pop_latency_ms(self) -> Optional[int]:
+        """Return elapsed milliseconds on the first audio chunk of a turn, or None thereafter."""
         if self.turn_first_audio_emitted:
             return None
         self.turn_first_audio_emitted = True
@@ -55,6 +60,7 @@ class VoiceTurnState:
         return max(1, int((time.perf_counter() - self.last_user_activity_ts) * 1000))
 
     def reset_turn(self) -> None:
+        """Clear per-turn audio latency state on turn completion or barge-in interruption."""
         self.turn_first_audio_emitted = False
         self.last_user_activity_ts = None
 
@@ -65,6 +71,7 @@ async def voice_websocket(
     user_id: int = 1,
     user_name: str = "SRE Engineer",
 ):
+    """Bridge full-duplex 16kHz/24kHz PCM16 audio and Telemetry HUD JSON between React and Gemini Live."""
     await websocket.accept()
     ws_send_lock = asyncio.Lock()
     state = VoiceTurnState()

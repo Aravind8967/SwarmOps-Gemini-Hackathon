@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
+from psycopg2.pool import ThreadedConnectionPool
 
 from default_prompts import SQL_SYSTEM_PROMPT
 from gemini_client import generate_embedding, generate_text
@@ -24,9 +25,17 @@ MUTABLE_FIELDS = {
     "root_cause_analysis",
     "short_description",
 }
+SNAPSHOT_COLUMNS = (
+    "incident_id, state, criticality, criticality_description, "
+    "assignment_group, assigned_to, resolution, root_cause_analysis, "
+    "short_description, closed_at, closed_by"
+)
+
+_DB_POOL: Optional[ThreadedConnectionPool] = None
 
 
 def get_db_config() -> Dict[str, Any]:
+    """Return PostgreSQL connection parameters loaded from environment variables."""
     return {
         "host": os.getenv("DB_HOST", "localhost"),
         "port": int(os.getenv("DB_PORT", "5432")),
@@ -36,17 +45,30 @@ def get_db_config() -> Dict[str, Any]:
     }
 
 
+def _get_pool() -> ThreadedConnectionPool:
+    """Lazily initialize a thread-safe PostgreSQL connection pool for low-latency tool calls."""
+    global _DB_POOL
+    if _DB_POOL is None or _DB_POOL.closed:
+        _DB_POOL = ThreadedConnectionPool(minconn=1, maxconn=12, **get_db_config())
+    return _DB_POOL
+
+
 @contextmanager
 def get_connection():
-    conn = psycopg2.connect(**get_db_config())
+    """Borrow a pooled PostgreSQL connection and return it cleanly after use."""
+    pool = _get_pool()
+    conn = pool.getconn()
     try:
         yield conn
+    except Exception:
+        conn.rollback()
+        raise
     finally:
-        conn.close()
+        pool.putconn(conn)
 
 
 def ensure_schema() -> None:
-    """Idempotently ensure Hackathon tables (kb_chunks, incident_audit) exist."""
+    """Idempotently ensure pgvector and SwarmOps tables (kb_chunks, incident_audit) exist."""
     ddl = """
     CREATE EXTENSION IF NOT EXISTS vector;
     CREATE SCHEMA IF NOT EXISTS identity;
@@ -92,33 +114,33 @@ def ensure_schema() -> None:
 
 
 def _serialize_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert a database dict row into JSON-safe types, stripping raw embedding vectors."""
     out: Dict[str, Any] = {}
     for k, v in row.items():
         if k == "embedding":
             continue
-        if hasattr(v, "isoformat"):
-            out[k] = v.isoformat()
-        else:
-            out[k] = v
+        out[k] = v.isoformat() if hasattr(v, "isoformat") else v
     return out
 
 
-# ================================= SQL =====================================
 class SQLInterface:
+    """Converts natural language incident questions into validated read-only PostgreSQL SELECT queries."""
+
     FORBIDDEN_KEYWORDS = re.compile(
         r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|COPY|EXECUTE)\b",
         re.IGNORECASE,
     )
 
     def generate_sql(self, question: str) -> str:
+        """Use Vertex AI Gemini to synthesize a PostgreSQL SELECT statement for the question."""
         prompt = f"{SQL_SYSTEM_PROMPT}\n\nUser Question: {question}\nSQL Query:"
         raw_response = generate_text(prompt, temperature=0.0, max_output_tokens=350)
         match = re.search(r"```sql\s*(.*?)\s*```", raw_response, re.DOTALL | re.IGNORECASE)
         sql = match.group(1).strip() if match else raw_response.strip()
-        sql = sql.strip("`").strip()
-        return sql
+        return sql.strip("`").strip()
 
     def _validate_readonly_sql(self, sql: str) -> str:
+        """Enforce single-statement SELECT-only execution to block destructive SQL."""
         cleaned = sql.strip().rstrip(";").strip()
         if not cleaned.lower().startswith("select"):
             raise ValueError("Only SELECT queries are permitted.")
@@ -129,6 +151,7 @@ class SQLInterface:
         return cleaned
 
     def sql_assistent(self, question: str, limit: int = 15) -> List[Dict[str, Any]]:
+        """Generate, validate, and execute a read-only SQL query against incident.incidents."""
         sql = self.generate_sql(question)
         logger.info(f"Generated SQL (Gemini): {sql}")
 
@@ -149,58 +172,8 @@ class SQLInterface:
                 return []
 
 
-# ======================== Vector search =======================================
 class VectorInterface:
-    def generate_embedding(self, text: str, task_type: str = "RETRIEVAL_QUERY") -> List[float]:
-        return generate_embedding(text, task_type=task_type)
-
-    def vector_search(
-        self,
-        query: str,
-        top_k: int = 5,
-        similarity_threshold: float = 0.45,
-    ) -> List[Dict[str, Any]]:
-        query_embedding = self.generate_embedding(query, task_type="RETRIEVAL_QUERY")
-
-        try:
-            with get_connection() as conn:
-                with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                    cur.execute(
-                        """
-                        SELECT
-                            incident_id,
-                            short_description,
-                            description,
-                            category,
-                            subcategory,
-                            assignment_group,
-                            criticality,
-                            criticality_description,
-                            state,
-                            resolution,
-                            root_cause_analysis,
-                            service,
-                            1 - (embedding <=> %s::vector) AS similarity
-                        FROM incident.incidents
-                        WHERE embedding IS NOT NULL
-                        ORDER BY embedding <=> %s::vector
-                        LIMIT %s;
-                        """,
-                        (query_embedding, query_embedding, top_k),
-                    )
-                    rows = cur.fetchall()
-        except psycopg2.Error as e:
-            logger.error(f"Database query failed during vector search: {e}")
-            return []
-
-        results = []
-        for r in rows:
-            sim = max(0.0, min(1.0, float(r["similarity"])))
-            if sim >= similarity_threshold:
-                item = dict(r)
-                item["similarity"] = round(sim, 4)
-                results.append(item)
-        return results
+    """Performs 768-dim semantic search across SRE SOPs and historical incidents via pgvector."""
 
     def search_kb_chunks(
         self,
@@ -209,46 +182,35 @@ class VectorInterface:
         similarity_threshold: float = 0.40,
         source_type: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Search unified incident.kb_chunks (SOPs + past incidents) using 768d Gemini embeddings."""
-        query_embedding = self.generate_embedding(query, task_type="RETRIEVAL_QUERY")
+        """Embed the query via gemini-embedding-001 (768d) and rank matching chunks in incident.kb_chunks."""
+        query_embedding = generate_embedding(query, task_type="RETRIEVAL_QUERY")
+
+        base_sql = """
+            SELECT
+                chunk_id,
+                source_type,
+                source_id,
+                title,
+                chunk_text,
+                metadata,
+                1 - (embedding <=> %s::vector) AS similarity
+            FROM incident.kb_chunks
+            WHERE embedding IS NOT NULL {type_filter}
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s;
+        """
 
         try:
             with get_connection() as conn:
                 with conn.cursor(cursor_factory=RealDictCursor) as cur:
                     if source_type in ("SOP", "INCIDENT"):
                         cur.execute(
-                            """
-                            SELECT
-                                chunk_id,
-                                source_type,
-                                source_id,
-                                title,
-                                chunk_text,
-                                metadata,
-                                1 - (embedding <=> %s::vector) AS similarity
-                            FROM incident.kb_chunks
-                            WHERE embedding IS NOT NULL AND source_type = %s
-                            ORDER BY embedding <=> %s::vector
-                            LIMIT %s;
-                            """,
+                            base_sql.format(type_filter="AND source_type = %s"),
                             (query_embedding, source_type, query_embedding, top_k),
                         )
                     else:
                         cur.execute(
-                            """
-                            SELECT
-                                chunk_id,
-                                source_type,
-                                source_id,
-                                title,
-                                chunk_text,
-                                metadata,
-                                1 - (embedding <=> %s::vector) AS similarity
-                            FROM incident.kb_chunks
-                            WHERE embedding IS NOT NULL
-                            ORDER BY embedding <=> %s::vector
-                            LIMIT %s;
-                            """,
+                            base_sql.format(type_filter=""),
                             (query_embedding, query_embedding, top_k),
                         )
                     rows = cur.fetchall()
@@ -274,12 +236,13 @@ class VectorInterface:
         return results
 
 
-# ========================== Conversation ===================================
 class ConversationInterface:
+    """Persists and retrieves per-user chat messages in conversation.messages."""
+
     def save_message(self, user_id: int, role: str, content: str) -> None:
+        """Save a user or assistant turn, creating a fallback user record if absent."""
         with get_connection() as conn:
-            cursor = conn.cursor()
-            try:
+            with conn.cursor() as cursor:
                 cursor.execute("SELECT user_id FROM identity.users WHERE user_id = %s;", (user_id,))
                 if not cursor.fetchone():
                     cursor.execute(
@@ -290,14 +253,10 @@ class ConversationInterface:
                     "INSERT INTO conversation.messages (user_id, role, content) VALUES (%s, %s, %s);",
                     (user_id, role, content),
                 )
-                conn.commit()
-            except Exception as e:
-                conn.rollback()
-                logger.error(f"Error saving conversation message: {e}")
-            finally:
-                cursor.close()
+            conn.commit()
 
     def get_last_messages(self, user_id: int, limit: int = 5) -> List[Dict[str, Any]]:
+        """Fetch the most recent N messages in chronological order."""
         with get_connection() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
@@ -318,24 +277,21 @@ class ConversationInterface:
                 ]
 
     def clear_history(self, user_id: int) -> bool:
+        """Delete all saved conversation history for a user."""
         with get_connection() as conn:
-            cursor = conn.cursor()
-            try:
+            with conn.cursor() as cursor:
                 cursor.execute("DELETE FROM conversation.messages WHERE user_id = %s;", (user_id,))
-                conn.commit()
-                return True
-            except Exception:
-                conn.rollback()
-                raise
-            finally:
-                cursor.close()
+            conn.commit()
+            return True
 
 
 class UserInterface:
+    """Handles user registration and authentication in identity.users."""
+
     def insert_user(self, user_name: str, user_role: str, password: str) -> Dict[str, Any]:
+        """Create a new user account and return its public profile fields."""
         with get_connection() as conn:
-            cursor = conn.cursor()
-            try:
+            with conn.cursor() as cursor:
                 cursor.execute(
                     """
                     INSERT INTO identity.users (user_name, user_role, password)
@@ -345,32 +301,16 @@ class UserInterface:
                     (user_name, user_role, password),
                 )
                 created_user = cursor.fetchone()
-                conn.commit()
-                return {
-                    "user_id": created_user[0],
-                    "user_name": created_user[1],
-                    "user_role": created_user[2],
-                    "created_at": str(created_user[3]),
-                }
-            finally:
-                cursor.close()
-
-    def get_user(self, user_name: str) -> Optional[Dict[str, Any]]:
-        with get_connection() as conn:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT * FROM identity.users WHERE user_name LIKE %s;", (user_name,))
-                user = cursor.fetchone()
-                if not user:
-                    return None
-                return {
-                    "user_id": user[0],
-                    "user_name": user[1],
-                    "user_role": user[2],
-                    "created_at": str(user[3]),
-                    "password": user[4],
-                }
+            conn.commit()
+            return {
+                "user_id": created_user[0],
+                "user_name": created_user[1],
+                "user_role": created_user[2],
+                "created_at": str(created_user[3]),
+            }
 
     def authenticate_user(self, user_name: str, password: str) -> Optional[Dict[str, Any]]:
+        """Verify username and password, returning user metadata on match."""
         with get_connection() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
@@ -393,7 +333,10 @@ class UserInterface:
 
 
 class IncidentInterface:
+    """Provides dashboard KPI statistics and ticket lookup queries on incident.incidents."""
+
     def get_stats(self) -> Dict[str, int]:
+        """Return total and state-wise counts (Open, In Progress, Pending, Closed)."""
         with get_connection() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
@@ -417,6 +360,7 @@ class IncidentInterface:
                 }
 
     def get_incidents_by_state(self, state: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Return incident summaries ordered newest-first, optionally filtered by state."""
         with get_connection() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cursor:
                 if state and state.lower() != "all":
@@ -442,6 +386,7 @@ class IncidentInterface:
                 return [_serialize_row(dict(r)) for r in cursor.fetchall()]
 
     def get_incident_by_id(self, incident_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch full ticket details (excluding vector column) for a single incident ID."""
         with get_connection() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cursor:
                 cursor.execute(
@@ -459,9 +404,11 @@ class IncidentInterface:
                 return _serialize_row(dict(row)) if row else None
 
 
-# ========================== Audit & Safe Mutations ===========================
 class AuditInterface:
+    """Manages two-phase ticket updates (dry-run proposal, transactional commit, and rollback)."""
+
     def _normalize_updates(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate mutable fields, canonicalize state names, and map criticality descriptions."""
         clean: Dict[str, Any] = {}
         for key, val in updates.items():
             if key not in MUTABLE_FIELDS or val is None:
@@ -490,17 +437,12 @@ class AuditInterface:
         actor: str,
         reason: str = "",
     ) -> Dict[str, Any]:
+        """Compute a non-destructive Before/After diff for review prior to committing."""
         clean_updates = self._normalize_updates(updates)
         with get_connection() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(
-                    """
-                    SELECT incident_id, short_description, state, criticality,
-                           criticality_description, assignment_group, assigned_to,
-                           resolution, root_cause_analysis, closed_at, closed_by
-                    FROM incident.incidents
-                    WHERE LOWER(incident_id) = LOWER(%s);
-                    """,
+                    f"SELECT {SNAPSHOT_COLUMNS} FROM incident.incidents WHERE LOWER(incident_id) = LOWER(%s);",
                     (incident_id,),
                 )
                 row = cur.fetchone()
@@ -529,6 +471,7 @@ class AuditInterface:
         }
 
     def commit_proposal(self, proposal: Dict[str, Any], actor: Optional[str] = None) -> Dict[str, Any]:
+        """Atomically apply an approved proposal and log before/after JSONB to incident.incident_audit."""
         incident_id = proposal["incident_id"]
         updates = dict(proposal["updates"])
         effective_actor = actor or proposal.get("actor") or "Voice Copilot"
@@ -537,14 +480,7 @@ class AuditInterface:
         with get_connection() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(
-                    """
-                    SELECT incident_id, state, criticality, criticality_description,
-                           assignment_group, assigned_to, resolution, root_cause_analysis,
-                           short_description, closed_at, closed_by
-                    FROM incident.incidents
-                    WHERE incident_id = %s
-                    FOR UPDATE;
-                    """,
+                    f"SELECT {SNAPSHOT_COLUMNS} FROM incident.incidents WHERE incident_id = %s FOR UPDATE;",
                     (incident_id,),
                 )
                 row = cur.fetchone()
@@ -552,11 +488,8 @@ class AuditInterface:
                     raise ValueError(f"Incident '{incident_id}' not found.")
                 before_snapshot = _serialize_row(dict(row))
 
-                set_clauses = []
-                params: List[Any] = []
-                for col, val in updates.items():
-                    set_clauses.append(f"{col} = %s")
-                    params.append(val)
+                set_clauses = [f"{col} = %s" for col in updates]
+                params: List[Any] = list(updates.values())
 
                 if updates.get("state") == "Closed":
                     set_clauses.append("closed_at = COALESCE(closed_at, NOW())")
@@ -572,9 +505,7 @@ class AuditInterface:
                     UPDATE incident.incidents
                     SET {', '.join(set_clauses)}
                     WHERE incident_id = %s
-                    RETURNING incident_id, state, criticality, criticality_description,
-                              assignment_group, assigned_to, resolution, root_cause_analysis,
-                              short_description, closed_at, closed_by;
+                    RETURNING {SNAPSHOT_COLUMNS};
                     """,
                     tuple(params),
                 )
@@ -609,11 +540,12 @@ class AuditInterface:
         actor: str = "Voice Copilot",
         reason: str = "Rollback requested",
     ) -> Dict[str, Any]:
+        """Restore an incident to its pre-change snapshot and append a ROLLBACK audit record."""
         with get_connection() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(
                     """
-                    SELECT audit_id, incident_id, action, before_data, after_data, rolled_back
+                    SELECT audit_id, incident_id, action, before_data, rolled_back
                     FROM incident.incident_audit
                     WHERE audit_id = %s
                     FOR UPDATE;
@@ -632,14 +564,7 @@ class AuditInterface:
                 before_data = orig["before_data"]
 
                 cur.execute(
-                    """
-                    SELECT incident_id, state, criticality, criticality_description,
-                           assignment_group, assigned_to, resolution, root_cause_analysis,
-                           short_description, closed_at, closed_by
-                    FROM incident.incidents
-                    WHERE incident_id = %s
-                    FOR UPDATE;
-                    """,
+                    f"SELECT {SNAPSHOT_COLUMNS} FROM incident.incidents WHERE incident_id = %s FOR UPDATE;",
                     (incident_id,),
                 )
                 current_snapshot = _serialize_row(dict(cur.fetchone()))
@@ -657,17 +582,14 @@ class AuditInterface:
                     "closed_by",
                 ]
                 set_clauses = [f"{c} = %s" for c in restore_cols]
-                params = [before_data.get(c) for c in restore_cols]
-                params.append(incident_id)
+                params = [before_data.get(c) for c in restore_cols] + [incident_id]
 
                 cur.execute(
                     f"""
                     UPDATE incident.incidents
                     SET {', '.join(set_clauses)}
                     WHERE incident_id = %s
-                    RETURNING incident_id, state, criticality, criticality_description,
-                              assignment_group, assigned_to, resolution, root_cause_analysis,
-                              short_description, closed_at, closed_by;
+                    RETURNING {SNAPSHOT_COLUMNS};
                     """,
                     tuple(params),
                 )
@@ -702,6 +624,7 @@ class AuditInterface:
         return rollback_row
 
     def list_audit_logs(self, limit: int = 25) -> List[Dict[str, Any]]:
+        """List recent audit and rollback entries newest-first."""
         with get_connection() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(

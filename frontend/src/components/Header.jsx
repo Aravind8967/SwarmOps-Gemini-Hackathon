@@ -1,5 +1,5 @@
 import React from 'react';
-import { ShieldAlert, LogOut, UserCheck } from 'lucide-react';
+import { ShieldAlert, LogOut } from 'lucide-react';
 
 export default function Header({ user, onLogout }) {
   return (

@@ -16,7 +16,6 @@ from database import (  # noqa: E402
     AuditInterface,
     ConversationInterface,
     IncidentInterface,
-    SQLInterface,
     UserInterface,
     VectorInterface,
     ensure_schema,
@@ -50,7 +49,6 @@ logger = logging.getLogger("incident_backend.api")
 
 # ---------- Initialize Core Services ---------------
 manager = Manager()
-sql_interface = SQLInterface()
 vector_interface = VectorInterface()
 conversation_interface = ConversationInterface()
 user_interface = UserInterface()

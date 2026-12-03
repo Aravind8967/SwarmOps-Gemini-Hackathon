@@ -154,7 +154,10 @@ def get_voice_tool_declarations() -> List[types.Tool]:
 
 
 class ITSMToolExecutor:
+    """Executes Gemini Live tool calls against PostgreSQL/pgvector and emits Telemetry HUD events."""
+
     def __init__(self, actor: str = "SRE Engineer"):
+        """Initialize tool executor bound to the active engineer's display name."""
         self.actor = actor
 
     def execute(self, name: str, args: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
@@ -270,6 +273,7 @@ class ITSMToolExecutor:
             return {"status": "error", "error": str(exc)}, hud_events
 
     def commit_by_id(self, proposal_id: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        """Commit a pending proposal_id and emit audit + dashboard stats refresh HUD events."""
         hud_events: List[Dict[str, Any]] = []
         proposal = PROPOSAL_REGISTRY.get(proposal_id)
         if not proposal:
@@ -285,6 +289,7 @@ class ITSMToolExecutor:
         return {"status": "committed", "audit_entry": audit_entry}, hud_events
 
     def reject_by_id(self, proposal_id: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        """Discard a pending proposal_id without mutating PostgreSQL."""
         hud_events: List[Dict[str, Any]] = []
         proposal = PROPOSAL_REGISTRY.get(proposal_id)
         if not proposal:
@@ -294,6 +299,7 @@ class ITSMToolExecutor:
         return {"status": "rejected", "proposal_id": proposal_id}, hud_events
 
     def rollback_by_id(self, audit_id: int, reason: str = "User requested rollback") -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        """Revert a committed audit_id to its before_data snapshot and emit HUD refresh events."""
         hud_events: List[Dict[str, Any]] = []
         rollback_entry = audit_interface.rollback_audit(audit_id=audit_id, actor=self.actor, reason=reason)
         hud_events.append({"type": "audit", "entry": rollback_entry, "rolled_back_audit_id": audit_id})

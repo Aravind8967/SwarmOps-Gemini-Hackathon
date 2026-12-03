@@ -142,3 +142,42 @@ WHERE state ILIKE 'Open';
 2026-12-03 19:29:50,153 [INFO] [incident_backend.api]: [TRANSACTION END] GET /api/audit | Status: 200 | Duration: 73.14ms | Client: 127.0.0.1
 2026-12-03 19:29:50,165 [INFO] [incident_backend.api]: [TRANSACTION START] GET /api/audit | Params: limit=15 | Client: 127.0.0.1
 2026-12-03 19:29:50,238 [INFO] [incident_backend.api]: [TRANSACTION END] GET /api/audit | Status: 200 | Duration: 73.61ms | Client: 127.0.0.1
+2026-12-03 22:59:32,570 [INFO] [incident_backend.api]: [TRANSACTION START] GET /api/health | Params:  | Client: testclient
+2026-12-03 22:59:32,602 [INFO] [incident_backend.api]: [TRANSACTION END] GET /api/health | Status: 200 | Duration: 32.11ms | Client: testclient
+2026-12-03 22:59:32,610 [INFO] [httpx]: HTTP Request: GET http://testserver/api/health "HTTP/1.1 200 OK"
+2026-12-03 22:59:32,617 [INFO] [incident_backend.api]: [TRANSACTION START] GET /api/incidents/stats | Params:  | Client: testclient
+2026-12-03 22:59:32,853 [INFO] [incident_backend.api]: [TRANSACTION END] GET /api/incidents/stats | Status: 200 | Duration: 235.38ms | Client: testclient
+2026-12-03 22:59:32,858 [INFO] [httpx]: HTTP Request: GET http://testserver/api/incidents/stats "HTTP/1.1 200 OK"
+2026-12-03 22:59:32,864 [INFO] [incident_backend.api]: [TRANSACTION START] GET /api/kb/search | Params: query=Redis+OOM+eviction&top_k=2 | Client: testclient
+2026-12-03 22:59:32,869 [INFO] [incident_backend.gemini_client]: Initializing Vertex AI client (project=project-f05a094b-17fb-4b57-b4e, location=asia-south1)
+2026-12-03 22:59:43,307 [INFO] [httpx]: HTTP Request: POST https://asia-south1-aiplatform.googleapis.com/v1beta1/projects/project-f05a094b-17fb-4b57-b4e/locations/asia-south1/publishers/google/models/gemini-embedding-001:predict "HTTP/1.1 200 OK"
+2026-12-03 22:59:43,624 [INFO] [incident_backend.api]: [TRANSACTION END] GET /api/kb/search | Status: 200 | Duration: 10760.47ms | Client: testclient
+2026-12-03 22:59:43,644 [INFO] [httpx]: HTTP Request: GET http://testserver/api/kb/search?query=Redis+OOM+eviction&top_k=2 "HTTP/1.1 200 OK"
+2026-12-03 22:59:43,667 [INFO] [incident_backend.api]: [TRANSACTION START] POST /api/chat | Params:  | Client: testclient
+2026-12-03 22:59:43,722 [INFO] [incident_backend.manager]: Classifying query context length: 5 messages
+2026-12-03 22:59:43,775 [INFO] [google_genai.models]: AFC is enabled with max remote calls: 10.
+2026-12-03 22:59:44,652 [INFO] [httpx]: HTTP Request: POST https://asia-south1-aiplatform.googleapis.com/v1beta1/projects/project-f05a094b-17fb-4b57-b4e/locations/asia-south1/publishers/google/models/gemini-3.5-flash:generateContent "HTTP/1.1 200 OK"
+2026-12-03 22:59:44,661 [WARNING] [google_genai.types]: Warning: there are non-text parts in the response: ['thought_signature'], returning concatenated text result from text parts. Check the full candidates.content.parts accessor to get the full model response.
+2026-12-03 22:59:44,662 [INFO] [incident_backend.manager]: Classification result: SQL
+2026-12-03 22:59:44,663 [INFO] [google_genai.models]: AFC is enabled with max remote calls: 10.
+2026-12-03 22:59:45,554 [INFO] [httpx]: HTTP Request: POST https://asia-south1-aiplatform.googleapis.com/v1beta1/projects/project-f05a094b-17fb-4b57-b4e/locations/asia-south1/publishers/google/models/gemini-3.5-flash:generateContent "HTTP/1.1 200 OK"
+2026-12-03 22:59:45,557 [WARNING] [google_genai.types]: Warning: there are non-text parts in the response: ['thought_signature'], returning concatenated text result from text parts. Check the full candidates.content.parts accessor to get the full model response.
+2026-12-03 22:59:45,557 [INFO] [incident_backend.database]: Generated SQL (Gemini): SELECT COUNT(*)
+FROM incident.incidents
+WHERE state ILIKE 'Open';
+2026-12-03 22:59:45,569 [INFO] [google_genai.models]: AFC is enabled with max remote calls: 10.
+2026-12-03 22:59:46,521 [INFO] [httpx]: HTTP Request: POST https://asia-south1-aiplatform.googleapis.com/v1beta1/projects/project-f05a094b-17fb-4b57-b4e/locations/asia-south1/publishers/google/models/gemini-3.5-flash:generateContent "HTTP/1.1 200 OK"
+2026-12-03 22:59:46,524 [WARNING] [google_genai.types]: Warning: there are non-text parts in the response: ['thought_signature'], returning concatenated text result from text parts. Check the full candidates.content.parts accessor to get the full model response.
+2026-12-03 22:59:46,570 [INFO] [incident_backend.api]: [TRANSACTION END] POST /api/chat | Status: 200 | Duration: 2903.22ms | Client: testclient
+2026-12-03 22:59:46,575 [INFO] [httpx]: HTTP Request: POST http://testserver/api/chat "HTTP/1.1 200 OK"
+2026-12-03 22:59:46,582 [INFO] [incident_backend.api]: [TRANSACTION START] GET /api/incidents | Params:  | Client: testclient
+2026-12-03 22:59:46,701 [INFO] [incident_backend.api]: [TRANSACTION END] GET /api/incidents | Status: 200 | Duration: 118.77ms | Client: testclient
+2026-12-03 22:59:46,705 [INFO] [httpx]: HTTP Request: GET http://testserver/api/incidents "HTTP/1.1 200 OK"
+2026-12-03 22:59:46,716 [INFO] [incident_backend.api]: [TRANSACTION START] GET /api/incidents/INC20260132 | Params:  | Client: testclient
+2026-12-03 22:59:46,729 [INFO] [incident_backend.api]: [TRANSACTION END] GET /api/incidents/INC20260132 | Status: 200 | Duration: 12.7ms | Client: testclient
+2026-12-03 22:59:46,734 [INFO] [httpx]: HTTP Request: GET http://testserver/api/incidents/INC20260132 "HTTP/1.1 200 OK"
+2026-12-03 22:59:46,768 [INFO] [incident_backend.database]: Committed audit_id=1 for INC20260132 by CleanupCheck
+2026-12-03 22:59:46,789 [INFO] [incident_backend.database]: Rolled back audit_id=1 -> new rollback audit_id=2
+2026-12-03 22:59:46,796 [INFO] [incident_backend.api]: [TRANSACTION START] GET /api/incidents/INC20260132 | Params:  | Client: testclient
+2026-12-03 22:59:46,806 [INFO] [incident_backend.api]: [TRANSACTION END] GET /api/incidents/INC20260132 | Status: 200 | Duration: 10.06ms | Client: testclient
+2026-12-03 22:59:46,810 [INFO] [httpx]: HTTP Request: GET http://testserver/api/incidents/INC20260132 "HTTP/1.1 200 OK"
