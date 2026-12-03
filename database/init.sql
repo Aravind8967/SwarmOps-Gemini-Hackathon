@@ -82,6 +82,46 @@ CREATE INDEX IF NOT EXISTS idx_incidents_assignment_group ON incident.incidents(
 CREATE INDEX IF NOT EXISTS idx_messages_user_id ON conversation.messages(user_id);
 CREATE INDEX IF NOT EXISTS idx_messages_user_created ON conversation.messages(user_id, created_at);
 
+-- Table: incident.kb_chunks (SOP runbooks + chunked historical incidents, 768-dim)
+CREATE TABLE IF NOT EXISTS incident.kb_chunks (
+    chunk_id BIGSERIAL PRIMARY KEY,
+    source_type VARCHAR(30) NOT NULL,
+    source_id VARCHAR(60) NOT NULL,
+    title TEXT NOT NULL,
+    chunk_text TEXT NOT NULL,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    embedding VECTOR(768),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT chk_kb_source_type
+        CHECK (source_type IN ('SOP', 'INCIDENT')),
+    CONSTRAINT uq_kb_source_chunk
+        UNIQUE (source_type, source_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kb_chunks_source_type ON incident.kb_chunks(source_type);
+CREATE INDEX IF NOT EXISTS idx_kb_chunks_source_id ON incident.kb_chunks(source_id);
+
+-- Table: incident.incident_audit (before/after JSONB snapshots + rollback tracking)
+CREATE TABLE IF NOT EXISTS incident.incident_audit (
+    audit_id BIGSERIAL PRIMARY KEY,
+    incident_id VARCHAR(30) NOT NULL,
+    action VARCHAR(30) NOT NULL,
+    actor VARCHAR(100) NOT NULL,
+    reason TEXT,
+    before_data JSONB NOT NULL,
+    after_data JSONB NOT NULL,
+    rolled_back BOOLEAN NOT NULL DEFAULT FALSE,
+    rollback_of_id BIGINT REFERENCES incident.incident_audit(audit_id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT chk_audit_action
+        CHECK (action IN ('UPDATE', 'ROLLBACK'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_incident_id ON incident.incident_audit(incident_id);
+CREATE INDEX IF NOT EXISTS idx_audit_created_at ON incident.incident_audit(created_at DESC);
+
 -- Create Roles
 DO $$ 
 BEGIN

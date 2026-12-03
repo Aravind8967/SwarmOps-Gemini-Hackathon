@@ -14,7 +14,7 @@ export default function Header({ user, onLogout }) {
       <div className="header-actions">
         <div className="status-pill">
           <div className="status-dot"></div>
-          <span>Backend Live</span>
+          <span>Vertex AI · asia-south1</span>
         </div>
 
         {user && (

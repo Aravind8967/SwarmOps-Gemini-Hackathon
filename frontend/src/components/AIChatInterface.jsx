@@ -1,34 +1,30 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Bot, Send, Trash2, Sparkles, MessageSquare, CornerDownLeft } from 'lucide-react';
+import { Bot, Send, Trash2, Sparkles, MessageSquare, Mic } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import VoiceCopilotPanel from './VoiceCopilotPanel';
 
-export default function AIChatInterface({ user, promptInject }) {
+export default function AIChatInterface({ user, promptInject, onStatsRefresh, onSelectIncident }) {
+  const [mode, setMode] = useState('voice'); // 'voice' | 'text'
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(null);
   const messagesEndRef = useRef(null);
 
-  // Auto-fetch conversation history for user_id on load
   useEffect(() => {
     if (user?.user_id) {
       fetchHistory();
     }
   }, [user]);
 
-  // Handle injected prompt from external components (e.g. Incident detail "Ask AI")
   useEffect(() => {
     if (promptInject) {
+      setMode('text');
       sendMessage(promptInject);
     }
   }, [promptInject]);
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  };
-
   useEffect(() => {
-    scrollToBottom();
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, loading]);
 
   const fetchHistory = async () => {
@@ -39,13 +35,12 @@ export default function AIChatInterface({ user, promptInject }) {
       if (data.messages && data.messages.length > 0) {
         setMessages(data.messages);
       } else {
-        // Default welcome message if history is empty
         setMessages([
           {
             role: 'assistant',
-            content: `Hello ${user.user_name || 'Engineer'}! I am your Incident Assistant. Ask me anything about current or past infrastructure incidents, SQL analytics, or failure resolutions.`,
-            route: 'GENERAL'
-          }
+            content: `Hello ${user.user_name || 'Engineer'}! I am SwarmOps AI powered by Vertex AI (asia-south1). Switch to Live Voice Copilot for real-time Gemini 3.8 Live voice & safe ticket updates, or ask SQL/KB analytics questions here.`,
+            route: 'GENERAL',
+          },
         ]);
       }
     } catch (err) {
@@ -62,8 +57,8 @@ export default function AIChatInterface({ user, promptInject }) {
           {
             role: 'assistant',
             content: 'Conversation history has been cleared. How can I help you today?',
-            route: 'GENERAL'
-          }
+            route: 'GENERAL',
+          },
         ]);
       }
     } catch (err) {
@@ -77,11 +72,8 @@ export default function AIChatInterface({ user, promptInject }) {
 
     if (!textToSend) setInput('');
 
-    // Append user message immediately
-    const userMsg = { role: 'user', content: questionText };
-    setMessages((prev) => [...prev, userMsg]);
+    setMessages((prev) => [...prev, { role: 'user', content: questionText }]);
     setLoading(true);
-    setError(null);
 
     try {
       const res = await fetch('/api/chat', {
@@ -89,32 +81,27 @@ export default function AIChatInterface({ user, promptInject }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           user_id: user.user_id,
-          question: questionText
+          question: questionText,
         }),
       });
 
       if (!res.ok) {
-        throw new Error('Failed to reach Incident Assistant backend');
+        throw new Error('Failed to reach SwarmOps Vertex AI backend');
       }
 
       const data = await res.json();
-
-      const aiMsg = {
-        role: 'assistant',
-        content: data.answer,
-        route: data.route
-      };
-
-      setMessages((prev) => [...prev, aiMsg]);
+      setMessages((prev) => [
+        ...prev,
+        { role: 'assistant', content: data.answer, route: data.route },
+      ]);
     } catch (err) {
-      setError(err.message);
       setMessages((prev) => [
         ...prev,
         {
           role: 'assistant',
-          content: `⚠️ Error: ${err.message}. Please verify the backend and Ollama are running.`,
-          route: 'INVALID'
-        }
+          content: `⚠️ Error: ${err.message}. Verify FastAPI backend and Vertex AI ADC credentials.`,
+          route: 'INVALID',
+        },
       ]);
     } finally {
       setLoading(false);
@@ -126,7 +113,7 @@ export default function AIChatInterface({ user, promptInject }) {
     'Did we see any incident related to EC2 instance failure before?',
     'How many open incidents are there?',
     'Count of incidents assigned to Arjun Menon',
-    'Who opened INC20260465 and when was it opened?'
+    'Who opened INC20260465 and when was it opened?',
   ];
 
   return (
@@ -134,86 +121,117 @@ export default function AIChatInterface({ user, promptInject }) {
       <div className="ai-header">
         <div className="ai-header-left">
           <div className="ai-avatar">
-            <Bot size={20} />
+            {mode === 'voice' ? <Mic size={20} /> : <Bot size={20} />}
           </div>
           <div>
-            <div className="ai-title">AI Incident Assistant</div>
-            <div className="ai-subtitle">Autonomous Intent Router (SQL, Vector & Contextual Reasoning)</div>
+            <div className="ai-title">SwarmOps Incident Commander</div>
+            <div className="ai-subtitle">
+              Vertex AI asia-south1 · gemini-3.8-live Voice + gemini-embedding-001 (768d) + pgvector
+            </div>
           </div>
         </div>
 
-        <div className="ai-actions">
-          <button className="btn-clear-chat" onClick={handleClearHistory} title="Clear conversation history from database">
-            <Trash2 size={14} />
-            <span>Clear History</span>
-          </button>
+        <div className="ai-actions" style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+          <div className="mode-switcher">
+            <button
+              className={`mode-tab ${mode === 'voice' ? 'active' : ''}`}
+              onClick={() => setMode('voice')}
+            >
+              <Mic size={14} />
+              <span>Voice Copilot</span>
+            </button>
+            <button
+              className={`mode-tab ${mode === 'text' ? 'active' : ''}`}
+              onClick={() => setMode('text')}
+            >
+              <MessageSquare size={14} />
+              <span>Text Chat</span>
+            </button>
+          </div>
+
+          {mode === 'text' && (
+            <button
+              className="btn-clear-chat"
+              onClick={handleClearHistory}
+              title="Clear conversation history from database"
+            >
+              <Trash2 size={14} />
+              <span>Clear History</span>
+            </button>
+          )}
         </div>
       </div>
 
-      <div className="chat-messages">
-        {messages.map((msg, index) => (
-          <div key={index} className={`message-item ${msg.role}`}>
-            <div className="msg-avatar">
-              {msg.role === 'user' ? 'U' : <Bot size={18} />}
-            </div>
-            <div className="msg-bubble">
-              {msg.role === 'assistant' && msg.route && (
-                <div className={`route-badge ${msg.route}`}>
-                  <Sparkles size={10} style={{ marginRight: '4px' }} />
-                  {msg.route} ROUTE
-                </div>
-              )}
-              <div style={{ wordBreak: 'break-word' }}>
-                <ReactMarkdown>{msg.content}</ReactMarkdown>
-              </div>
-            </div>
-          </div>
-        ))}
-
-        {loading && (
-          <div className="message-item assistant">
-            <div className="msg-avatar">
-              <Bot size={18} />
-            </div>
-            <div className="msg-bubble" style={{ color: '#9ca3af', fontStyle: 'italic' }}>
-              Thinking & querying database...
-            </div>
-          </div>
-        )}
-
-        <div ref={messagesEndRef} />
-      </div>
-
-      {/* Preset Suggestion Chips */}
-      <div className="suggestions-bar">
-        {presetPrompts.map((prompt, i) => (
-          <button key={i} className="suggestion-chip" onClick={() => sendMessage(prompt)}>
-            <MessageSquare size={12} style={{ display: 'inline', marginRight: '6px' }} />
-            {prompt}
-          </button>
-        ))}
-      </div>
-
-      {/* Chat Input Bar */}
-      <form
-        className="chat-input-area"
-        onSubmit={(e) => {
-          e.preventDefault();
-          sendMessage();
-        }}
-      >
-        <input
-          type="text"
-          className="chat-input"
-          placeholder="Ask AI assistant about incidents, system errors, counts, or history..."
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
+      {mode === 'voice' ? (
+        <VoiceCopilotPanel
+          user={user}
+          onStatsRefresh={onStatsRefresh}
+          onSelectIncident={onSelectIncident}
         />
-        <button type="submit" className="btn-send" disabled={loading || !input.trim()}>
-          <span>Send</span>
-          <Send size={16} />
-        </button>
-      </form>
+      ) : (
+        <>
+          <div className="chat-messages">
+            {messages.map((msg, index) => (
+              <div key={index} className={`message-item ${msg.role}`}>
+                <div className="msg-avatar">{msg.role === 'user' ? 'U' : <Bot size={18} />}</div>
+                <div className="msg-bubble">
+                  {msg.role === 'assistant' && msg.route && (
+                    <div className={`route-badge ${msg.route}`}>
+                      <Sparkles size={10} style={{ marginRight: '4px' }} />
+                      {msg.route} ROUTE
+                    </div>
+                  )}
+                  <div style={{ wordBreak: 'break-word' }}>
+                    <ReactMarkdown>{msg.content}</ReactMarkdown>
+                  </div>
+                </div>
+              </div>
+            ))}
+
+            {loading && (
+              <div className="message-item assistant">
+                <div className="msg-avatar">
+                  <Bot size={18} />
+                </div>
+                <div className="msg-bubble" style={{ color: '#9ca3af', fontStyle: 'italic' }}>
+                  Querying PostgreSQL & Vertex AI (asia-south1)...
+                </div>
+              </div>
+            )}
+
+            <div ref={messagesEndRef} />
+          </div>
+
+          <div className="suggestions-bar">
+            {presetPrompts.map((prompt, i) => (
+              <button key={i} className="suggestion-chip" onClick={() => sendMessage(prompt)}>
+                <MessageSquare size={12} style={{ display: 'inline', marginRight: '6px' }} />
+                {prompt}
+              </button>
+            ))}
+          </div>
+
+          <form
+            className="chat-input-area"
+            onSubmit={(e) => {
+              e.preventDefault();
+              sendMessage();
+            }}
+          >
+            <input
+              type="text"
+              className="chat-input"
+              placeholder="Ask AI assistant about incidents, SOPs, counts, or history..."
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+            />
+            <button type="submit" className="btn-send" disabled={loading || !input.trim()}>
+              <span>Send</span>
+              <Send size={16} />
+            </button>
+          </form>
+        </>
+      )}
     </div>
   );
 }

@@ -109,7 +109,12 @@ export default function App() {
         </div>
 
         {/* AI Interface spanning the main workspace below stat cards */}
-        <AIChatInterface user={user} promptInject={injectedPrompt} />
+        <AIChatInterface
+          user={user}
+          promptInject={injectedPrompt}
+          onStatsRefresh={fetchStats}
+          onSelectIncident={(id) => setSelectedIncidentId(id)}
+        />
       </main>
 
       {/* Incidents List Modal when Stat Card is clicked */}
