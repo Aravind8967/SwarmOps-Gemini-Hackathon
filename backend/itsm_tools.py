@@ -1,0 +1,301 @@
+import logging
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+
+from google.genai import types
+
+from database import AuditInterface, IncidentInterface, SQLInterface, VectorInterface
+
+logger = logging.getLogger("incident_backend.itsm_tools")
+
+sql_interface = SQLInterface()
+vector_interface = VectorInterface()
+incident_interface = IncidentInterface()
+audit_interface = AuditInterface()
+
+# Shared proposal cache so both Voice tool calls and React HUD Approve buttons work seamlessly
+PROPOSAL_REGISTRY: Dict[str, Dict[str, Any]] = {}
+
+
+def get_voice_tool_declarations() -> List[types.Tool]:
+    """Return Gemini Live function declarations for read, RAG, dry-run diff, commit, and rollback."""
+    declarations = [
+        types.FunctionDeclaration(
+            name="get_incident_stats",
+            description="Get live counts of total, Open, In Progress, Pending, and Closed incidents.",
+            parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        ),
+        types.FunctionDeclaration(
+            name="lookup_incident",
+            description="Fetch full details of a specific incident ticket by its ID (e.g., INC20260465).",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "incident_id": types.Schema(
+                        type=types.Type.STRING,
+                        description="Incident ID such as INC20260465",
+                    )
+                },
+                required=["incident_id"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="query_incidents_sql",
+            description=(
+                "Run a read-only SQL analytics query over incident.incidents for counts, rankings, "
+                "filtering by state, criticality (1=Critical..4=Low), category, service, or assignee."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "question": types.Schema(
+                        type=types.Type.STRING,
+                        description="Natural language question to convert into a SELECT query",
+                    )
+                },
+                required=["question"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="search_knowledge_base",
+            description=(
+                "Semantic vector search (768-dim pgvector) across SRE Standard Operating Procedures (SOPs) "
+                "and historical resolved incidents. Always use this for troubleshooting, root cause, or past failures."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "query": types.Schema(
+                        type=types.Type.STRING,
+                        description="Error message, symptom, service, or troubleshooting query",
+                    ),
+                    "top_k": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Number of citations to return (default 4)",
+                    ),
+                },
+                required=["query"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="propose_incident_update",
+            description=(
+                "Prepare a safe dry-run Before/After diff for updating an incident ticket WITHOUT applying it yet. "
+                "Always call this first and ask the engineer for confirmation before calling commit_incident_update."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "incident_id": types.Schema(type=types.Type.STRING, description="Target incident ID"),
+                    "state": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional new state: Open, In Progress, Pending, or Closed",
+                    ),
+                    "criticality": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Optional criticality level: 1=Critical, 2=High, 3=Medium, 4=Very Low",
+                    ),
+                    "assignment_group": types.Schema(type=types.Type.STRING, description="Optional new assignment group"),
+                    "assigned_to": types.Schema(type=types.Type.STRING, description="Optional new assignee name"),
+                    "resolution": types.Schema(type=types.Type.STRING, description="Optional resolution summary"),
+                    "root_cause_analysis": types.Schema(type=types.Type.STRING, description="Optional RCA summary"),
+                    "reason": types.Schema(type=types.Type.STRING, description="Short reason for the proposed change"),
+                },
+                required=["incident_id"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="commit_incident_update",
+            description=(
+                "Commit a previously proposed incident update after the engineer explicitly confirms. "
+                "Writes an immutable before/after JSON audit record to incident.incident_audit."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "proposal_id": types.Schema(
+                        type=types.Type.STRING,
+                        description="The proposal_id returned by propose_incident_update",
+                    )
+                },
+                required=["proposal_id"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="rollback_incident_update",
+            description="Roll back a previously committed incident audit entry by its audit_id.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "audit_id": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Audit ID to roll back",
+                    ),
+                    "reason": types.Schema(
+                        type=types.Type.STRING,
+                        description="Reason for rollback",
+                    ),
+                },
+                required=["audit_id"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_recent_audits",
+            description="List recent incident audit trail entries including audit_id and rollback availability.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "limit": types.Schema(type=types.Type.INTEGER, description="Max rows to fetch (default 5)"),
+                },
+            ),
+        ),
+    ]
+    return [types.Tool(function_declarations=declarations)]
+
+
+class ITSMToolExecutor:
+    def __init__(self, actor: str = "SRE Engineer"):
+        self.actor = actor
+
+    def execute(self, name: str, args: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        """Execute a Gemini tool call synchronously and return (tool_response, hud_events)."""
+        hud_events: List[Dict[str, Any]] = []
+        args = args or {}
+
+        try:
+            if name == "get_incident_stats":
+                stats = incident_interface.get_stats()
+                return {"status": "ok", "stats": stats}, hud_events
+
+            if name == "lookup_incident":
+                inc_id = str(args.get("incident_id", "")).strip()
+                inc = incident_interface.get_incident_by_id(inc_id)
+                if not inc:
+                    return {"status": "not_found", "error": f"Incident {inc_id} not found"}, hud_events
+                hud_events.append(
+                    {
+                        "type": "citations",
+                        "query": inc_id,
+                        "items": [
+                            {
+                                "source_type": "INCIDENT",
+                                "source_id": inc["incident_id"],
+                                "title": inc["short_description"],
+                                "snippet": (inc.get("resolution") or inc.get("description") or "")[:240],
+                                "similarity": 1.0,
+                                "state": inc.get("state"),
+                            }
+                        ],
+                    }
+                )
+                return {"status": "ok", "incident": inc}, hud_events
+
+            if name == "query_incidents_sql":
+                question = str(args.get("question", "")).strip()
+                rows = sql_interface.sql_assistent(question, limit=12)
+                return {"status": "ok", "count": len(rows), "rows": rows}, hud_events
+
+            if name == "search_knowledge_base":
+                query = str(args.get("query", "")).strip()
+                top_k = int(args.get("top_k") or 4)
+                chunks = vector_interface.search_kb_chunks(query, top_k=top_k, similarity_threshold=0.35)
+                citations = [
+                    {
+                        "source_type": c["source_type"],
+                        "source_id": c["source_id"],
+                        "title": c["title"],
+                        "snippet": c["chunk_text"][:260],
+                        "similarity": c["similarity"],
+                        "metadata": c.get("metadata", {}),
+                    }
+                    for c in chunks
+                ]
+                hud_events.append({"type": "citations", "query": query, "items": citations})
+                return {"status": "ok", "matches": citations}, hud_events
+
+            if name == "propose_incident_update":
+                inc_id = str(args.get("incident_id", "")).strip()
+                updates = {
+                    k: args.get(k)
+                    for k in (
+                        "state",
+                        "criticality",
+                        "assignment_group",
+                        "assigned_to",
+                        "resolution",
+                        "root_cause_analysis",
+                    )
+                    if args.get(k) is not None
+                }
+                reason = str(args.get("reason") or "Voice Copilot proposed update")
+                proposal = audit_interface.build_proposal(
+                    incident_id=inc_id,
+                    updates=updates,
+                    actor=self.actor,
+                    reason=reason,
+                )
+                proposal_id = f"prop_{uuid.uuid4().hex[:8]}"
+                proposal["proposal_id"] = proposal_id
+                proposal["status"] = "PENDING"
+                PROPOSAL_REGISTRY[proposal_id] = proposal
+
+                hud_events.append({"type": "proposal_diff", "proposal": proposal})
+                return {
+                    "status": "pending_confirmation",
+                    "proposal_id": proposal_id,
+                    "incident_id": proposal["incident_id"],
+                    "before": proposal["before"],
+                    "after": proposal["after"],
+                    "instruction": "Read the proposed changes to the engineer and ask for confirmation before committing.",
+                }, hud_events
+
+            if name == "commit_incident_update":
+                proposal_id = str(args.get("proposal_id", "")).strip()
+                return self.commit_by_id(proposal_id)
+
+            if name == "rollback_incident_update":
+                audit_id = int(args.get("audit_id"))
+                reason = str(args.get("reason") or "Voice-requested rollback")
+                return self.rollback_by_id(audit_id, reason=reason)
+
+            if name == "get_recent_audits":
+                limit = int(args.get("limit") or 5)
+                audits = audit_interface.list_audit_logs(limit=limit)
+                return {"status": "ok", "audits": audits}, hud_events
+
+            return {"status": "error", "error": f"Unknown tool: {name}"}, hud_events
+
+        except Exception as exc:
+            logger.error(f"Error executing ITSM tool '{name}': {exc}")
+            return {"status": "error", "error": str(exc)}, hud_events
+
+    def commit_by_id(self, proposal_id: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        hud_events: List[Dict[str, Any]] = []
+        proposal = PROPOSAL_REGISTRY.get(proposal_id)
+        if not proposal:
+            return {"status": "error", "error": f"Proposal '{proposal_id}' not found or expired."}, hud_events
+        if proposal.get("status") != "PENDING":
+            return {"status": "error", "error": f"Proposal '{proposal_id}' is already {proposal.get('status')}."}, hud_events
+
+        audit_entry = audit_interface.commit_proposal(proposal, actor=self.actor)
+        proposal["status"] = "COMMITTED"
+        hud_events.append({"type": "proposal_resolved", "proposal_id": proposal_id, "status": "COMMITTED"})
+        hud_events.append({"type": "audit", "entry": audit_entry})
+        hud_events.append({"type": "stats_refresh"})
+        return {"status": "committed", "audit_entry": audit_entry}, hud_events
+
+    def reject_by_id(self, proposal_id: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        hud_events: List[Dict[str, Any]] = []
+        proposal = PROPOSAL_REGISTRY.get(proposal_id)
+        if not proposal:
+            return {"status": "error", "error": f"Proposal '{proposal_id}' not found."}, hud_events
+        proposal["status"] = "REJECTED"
+        hud_events.append({"type": "proposal_resolved", "proposal_id": proposal_id, "status": "REJECTED"})
+        return {"status": "rejected", "proposal_id": proposal_id}, hud_events
+
+    def rollback_by_id(self, audit_id: int, reason: str = "User requested rollback") -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        hud_events: List[Dict[str, Any]] = []
+        rollback_entry = audit_interface.rollback_audit(audit_id=audit_id, actor=self.actor, reason=reason)
+        hud_events.append({"type": "audit", "entry": rollback_entry, "rolled_back_audit_id": audit_id})
+        hud_events.append({"type": "stats_refresh"})
+        return {"status": "rolled_back", "rollback_entry": rollback_entry}, hud_events
