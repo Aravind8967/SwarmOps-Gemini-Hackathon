@@ -141,7 +141,7 @@ CREATE TABLE IF NOT EXISTS incident.incident_audit (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT chk_audit_action
-        CHECK (action IN ('CREATE', 'UPDATE', 'ROLLBACK'))
+        CHECK (action IN ('CREATE', 'UPDATE', 'DELETE', 'ROLLBACK'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_incident_id ON incident.incident_audit(incident_id);

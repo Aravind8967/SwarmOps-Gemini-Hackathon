@@ -34,8 +34,9 @@ Core Rules:
    - Use `lookup_incident` for a specific incident ID (e.g. INC20260465).
    - Use `search_knowledge_base` for troubleshooting steps, SOP runbooks, or similar past incidents—always cite exact SOP IDs (e.g. SOP-K8S-01) or Incident IDs.
    - When asked "Is there any incident related to X?" or "How many incidents are related to X failure?", call `search_knowledge_base` (alongside `query_incidents_sql` if a count is also requested) so similar historical tickets and SOPs are surfaced.
-4. Mandatory Incident Creation, Update & Closure Governance:
+4. Mandatory Incident Creation, Update, Delete & Closure Governance:
    - To create a NEW incident, call `propose_create_incident` with the problem summary, category/service, criticality, and optional worknote, summarize it briefly, and call `commit_incident_update` after confirmation.
+   - To DELETE an incident (e.g., created by mistake), collect the `reason` if not given, call `propose_delete_incident`, confirm briefly with the engineer, and call `commit_incident_update` once confirmed.
    - Whenever the user asks to update or change ANY existing incident field (state, criticality, assignee, assignment group, or details), you MUST collect BOTH:
      (a) a `reason` for the change/update, AND
      (b) a `worknote` / workaround note (plus `resolution` when closing to `Closed`).
@@ -57,6 +58,29 @@ class VoiceTurnState:
         self.user_buf: List[str] = []
         self.assistant_buf: List[str] = []
         self.audio_chunks_in_turn: int = 0
+        self.current_turn_route: str = "GENERAL"
+        self.current_turn_source: str = "voice"
+
+    def record_tool_route(self, tool_names: List[str]) -> str:
+        """Determine semantic route badge for the current turn from executed ITSM tools."""
+        action_tools = {
+            "propose_create_incident",
+            "propose_incident_update",
+            "propose_delete_incident",
+            "commit_incident_update",
+            "rollback_incident_update",
+            "add_incident_worknote",
+        }
+        if any(t in action_tools for t in tool_names):
+            self.current_turn_route = "ACTION"
+        elif "search_knowledge_base" in tool_names and self.current_turn_route != "ACTION":
+            self.current_turn_route = "VECTOR"
+        elif any(
+            t in {"query_incidents_sql", "lookup_incident", "get_incident_stats", "get_recent_audits"}
+            for t in tool_names
+        ) and self.current_turn_route not in {"ACTION", "VECTOR"}:
+            self.current_turn_route = "SQL"
+        return self.current_turn_route
 
     def mark_user_input(self, pcm_bytes: Optional[bytes] = None) -> None:
         """Record timestamp of latest active user speech chunk before the model's first audio reply."""
@@ -91,6 +115,8 @@ class VoiceTurnState:
         self.turn_first_audio_emitted = False
         self.last_user_activity_ts = None
         self.audio_chunks_in_turn = 0
+        self.current_turn_route = "GENERAL"
+        self.current_turn_source = "voice"
 
 
 def _merge_transcript(parts: List[str]) -> str:
@@ -128,7 +154,7 @@ async def voice_websocket(
             await websocket.send_bytes(data)
 
     async def flush_voice_buffers(save_user: bool = True, save_assistant: bool = True) -> None:
-        """Persist accumulated user/assistant voice transcripts to PostgreSQL."""
+        """Persist accumulated user/assistant transcripts to PostgreSQL with accurate route & source."""
         if save_user and state.user_buf:
             user_text = _merge_transcript(state.user_buf)
             state.user_buf.clear()
@@ -139,8 +165,8 @@ async def voice_websocket(
                     "user",
                     user_text,
                     active_conv_id,
-                    "voice",
-                    "VOICE",
+                    state.current_turn_source,
+                    None,
                 )
         if save_assistant and state.assistant_buf:
             assistant_text = _merge_transcript(state.assistant_buf)
@@ -152,8 +178,8 @@ async def voice_websocket(
                     "assistant",
                     assistant_text,
                     active_conv_id,
-                    "voice",
-                    "VOICE",
+                    state.current_turn_source,
+                    state.current_turn_route,
                 )
 
     await send_json(
@@ -252,6 +278,7 @@ async def voice_websocket(
                             text = str(data.get("text", "")).strip()
                             if text:
                                 state.reset_turn()
+                                state.current_turn_source = "text"
                                 state.last_user_activity_ts = time.perf_counter()
                                 await send_json(
                                     {
@@ -269,7 +296,7 @@ async def voice_websocket(
                                     text,
                                     active_conv_id,
                                     "text",
-                                    "VOICE",
+                                    None,
                                 )
                                 # Use realtime_input(text=...) so active audio VAD stays synchronized across turns
                                 async with gemini_send_lock:
@@ -374,7 +401,8 @@ async def voice_websocket(
                                         "role": "assistant",
                                         "text": chunk,
                                         "finished": finished,
-                                        "source": "voice",
+                                        "source": state.current_turn_source,
+                                        "route": state.current_turn_route,
                                     }
                                 )
                                 if finished:
@@ -391,18 +419,21 @@ async def voice_websocket(
 
                             if server_content.turn_complete:
                                 logger.info(
-                                    f"Gemini Live turn_complete (audio_chunks={state.audio_chunks_in_turn})"
+                                    f"Gemini Live turn_complete (audio_chunks={state.audio_chunks_in_turn}, route={state.current_turn_route})"
                                 )
+                                final_route = state.current_turn_route
+                                final_source = state.current_turn_source
                                 await flush_voice_buffers(save_user=True, save_assistant=True)
                                 state.reset_turn()
-                                await send_json({"type": "turn_complete"})
+                                await send_json({"type": "turn_complete", "route": final_route, "source": final_source})
 
                         tool_call = response.tool_call
                         if tool_call and tool_call.function_calls:
                             await flush_voice_buffers(save_user=True, save_assistant=False)
                             fn_names = [fc.name for fc in tool_call.function_calls]
-                            logger.info(f"Gemini Live tool_call: {fn_names}")
-                            await send_json({"type": "tool_status", "status": "running", "tools": fn_names})
+                            turn_route = state.record_tool_route(fn_names)
+                            logger.info(f"Gemini Live tool_call: {fn_names} (route={turn_route})")
+                            await send_json({"type": "tool_status", "status": "running", "tools": fn_names, "route": turn_route})
 
                             function_responses = []
                             for fc in tool_call.function_calls:
