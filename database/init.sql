@@ -15,17 +15,39 @@ CREATE TABLE IF NOT EXISTS identity.users (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Table: conversation.conversations
+CREATE TABLE IF NOT EXISTS conversation.conversations (
+    conversation_id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    title VARCHAR(120) NOT NULL DEFAULT 'New Incident Session',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT fk_conversations_user
+        FOREIGN KEY (user_id)
+        REFERENCES identity.users(user_id)
+        ON DELETE CASCADE
+);
+
 -- Table: conversation.messages
 CREATE TABLE IF NOT EXISTS conversation.messages (
     message_id BIGSERIAL PRIMARY KEY,
     user_id BIGINT NOT NULL,
+    conversation_id BIGINT,
     role VARCHAR(20) NOT NULL,
+    source VARCHAR(20) NOT NULL DEFAULT 'text',
+    route VARCHAR(30),
     content TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT fk_messages_user
         FOREIGN KEY (user_id)
         REFERENCES identity.users(user_id)
+        ON DELETE CASCADE,
+
+    CONSTRAINT fk_messages_conversation
+        FOREIGN KEY (conversation_id)
+        REFERENCES conversation.conversations(conversation_id)
         ON DELETE CASCADE,
 
     CONSTRAINT chk_message_role
@@ -79,8 +101,10 @@ CREATE INDEX IF NOT EXISTS idx_incidents_criticality ON incident.incidents(criti
 CREATE INDEX IF NOT EXISTS idx_incidents_assignment_group ON incident.incidents(assignment_group);
 
 -- Indexing for Conversation
+CREATE INDEX IF NOT EXISTS idx_conversations_user_updated ON conversation.conversations(user_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_user_id ON conversation.messages(user_id);
 CREATE INDEX IF NOT EXISTS idx_messages_user_created ON conversation.messages(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON conversation.messages(conversation_id, created_at, message_id);
 
 -- Table: incident.kb_chunks (SOP runbooks + chunked historical incidents, 768-dim)
 CREATE TABLE IF NOT EXISTS incident.kb_chunks (

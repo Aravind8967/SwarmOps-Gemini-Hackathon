@@ -133,9 +133,9 @@ class Manager:
             logger.error(f"Error drafting answer with Gemini: {e}")
             return f"Error drafting answer: {e}"
 
-    def chat(self, user_id, question):
+    def chat(self, user_id, question, conversation_id=None):
         """Classify, execute, persist, and return (answer, route) for a text chat turn."""
-        history = conversation.get_last_messages(user_id, limit=5)
+        history = conversation.get_last_messages(user_id, limit=5, conversation_id=conversation_id)
         route = self.classify_query(question, history)
 
         if route == "SQL":
@@ -159,11 +159,24 @@ class Manager:
         elif route == "INVALID":
             answer = (
                 "Text chat is read-only for safety. To propose and safely apply incident updates "
-                "with before/after diff review and audit rollback, use the Live Voice Copilot."
+                "with before/after diff review and audit rollback, press Alt+M to speak or ask the Live Voice Copilot."
             )
         else:
             answer = "Unknown route. Please refine your question."
 
-        conversation.save_message(user_id, "user", question)
-        conversation.save_message(user_id, "assistant", answer)
+        conversation.save_message(
+            user_id,
+            "user",
+            question,
+            conversation_id=conversation_id,
+            source="text",
+        )
+        conversation.save_message(
+            user_id,
+            "assistant",
+            answer,
+            conversation_id=conversation_id,
+            source="text",
+            route=route,
+        )
         return answer, route

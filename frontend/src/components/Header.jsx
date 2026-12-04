@@ -1,7 +1,7 @@
 import React from 'react';
-import { ShieldAlert, LogOut } from 'lucide-react';
+import { ShieldAlert, LogOut, Compass } from 'lucide-react';
 
-export default function Header({ user, onLogout }) {
+export default function Header({ user, onLogout, onStartTour }) {
   return (
     <header className="app-header">
       <div className="brand-section">
@@ -16,6 +16,13 @@ export default function Header({ user, onLogout }) {
           <div className="status-dot"></div>
           <span>Vertex AI · asia-south1</span>
         </div>
+
+        {onStartTour && (
+          <button className="btn-tour" onClick={onStartTour} title="Launch interactive component tour">
+            <Compass size={15} />
+            <span>Guided Tour</span>
+          </button>
+        )}
 
         {user && (
           <div className="user-badge">

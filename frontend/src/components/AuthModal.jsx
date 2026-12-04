@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ShieldAlert, User, Lock, Briefcase } from 'lucide-react';
+import { ShieldAlert, User, Lock, Briefcase, Sparkles } from 'lucide-react';
 
 export default function AuthModal({ onLogin }) {
   const [isSignUp, setIsSignUp] = useState(false);
@@ -19,10 +19,9 @@ export default function AuthModal({ onLogin }) {
     }
 
     setLoading(true);
-
     try {
       const endpoint = isSignUp ? '/api/auth/signup' : '/api/auth/login';
-      const bodyData = isSignUp 
+      const bodyData = isSignUp
         ? { user_name: userName.trim(), user_role: userRole, user_pass: password }
         : { user_name: userName.trim(), password: password };
 
@@ -33,12 +32,27 @@ export default function AuthModal({ onLogin }) {
       });
 
       const data = await res.json();
-
       if (!res.ok) {
         throw new Error(data.detail || 'Authentication failed');
       }
+      onLogin(data.user, { startTour: false });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
 
-      onLogin(data.user);
+  const handleDemoLogin = async () => {
+    setError('');
+    setLoading(true);
+    try {
+      const res = await fetch('/api/auth/demo', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || 'Demo login failed');
+      }
+      onLogin(data.user, { startTour: true });
     } catch (err) {
       setError(err.message);
     } finally {
@@ -55,14 +69,31 @@ export default function AuthModal({ onLogin }) {
           </div>
         </div>
 
-        <h1 className="auth-title">SwarmOps</h1>
+        <h1 className="auth-title">SwarmOps Voice AI</h1>
         <p className="auth-subtitle">
-          {isSignUp ? 'Create an account for Incident AI' : 'Sign in to Incident Manager Assistant'}
+          {isSignUp
+            ? 'Create an account for Incident AI'
+            : 'Vertex AI (asia-south1) Incident Operations'}
         </p>
+
+        {/* One-Click Demo Reviewer Login */}
+        <button
+          type="button"
+          className="btn-demo-login"
+          onClick={handleDemoLogin}
+          disabled={loading}
+        >
+          <Sparkles size={16} />
+          <span>Demo Reviewer Login (Instant + Guided Tour)</span>
+        </button>
+
+        <div className="auth-divider">
+          <span>or sign in with credentials</span>
+        </div>
 
         {error && <div className="error-banner">{error}</div>}
 
-        <form onSubmit={handleSubmit} className="auth-form" style={{ marginTop: '16px' }}>
+        <form onSubmit={handleSubmit} className="auth-form">
           <div className="form-group">
             <label className="form-label">Username</label>
             <div className="input-wrapper">
@@ -116,7 +147,13 @@ export default function AuthModal({ onLogin }) {
 
         <div className="auth-toggle">
           {isSignUp ? 'Already have an account?' : "Don't have an account?"}
-          <span className="auth-toggle-link" onClick={() => { setIsSignUp(!isSignUp); setError(''); }}>
+          <span
+            className="auth-toggle-link"
+            onClick={() => {
+              setIsSignUp(!isSignUp);
+              setError('');
+            }}
+          >
             {isSignUp ? 'Log In' : 'Sign Up'}
           </span>
         </div>
