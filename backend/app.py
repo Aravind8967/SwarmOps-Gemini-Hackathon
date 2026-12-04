@@ -2,7 +2,7 @@ import logging
 import os
 import time
 from datetime import datetime
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, status
@@ -128,6 +128,9 @@ class ChatResponse(BaseModel):
     question: str
     answer: str
     route: str
+    citations: List[Dict[str, Any]] = Field(default_factory=list)
+    latency_ms: int = 0
+    telemetry: Dict[str, Any] = Field(default_factory=dict)
     timestamp: str
 
 
@@ -222,23 +225,28 @@ def health_check():
 
 @app.post("/api/chat", response_model=ChatResponse, tags=["Chat"])
 def chat_endpoint(request: ChatRequest):
-    """Run unified text chat turn and persist into the active conversation_id."""
+    """Run unified text chat turn, measure latency_ms, return top-3 citations, and persist."""
     try:
+        t0 = time.perf_counter()
         conv_id = request.conversation_id
         if conv_id is None:
             conv = conversation_interface.get_or_create_default_conversation(request.user_id)
             conv_id = int(conv["conversation_id"])
-        answer, route = manager.chat(
+        answer, route, citations = manager.chat(
             user_id=request.user_id,
             question=request.question,
             conversation_id=conv_id,
         )
+        latency_ms = max(1, round((time.perf_counter() - t0) * 1000))
         return ChatResponse(
             user_id=request.user_id,
             conversation_id=conv_id,
             question=request.question,
             answer=answer,
             route=route,
+            citations=citations[:3],
+            latency_ms=latency_ms,
+            telemetry={"type": "telemetry", "latency_ms": latency_ms},
             timestamp=datetime.now().isoformat(),
         )
     except Exception as e:
@@ -507,10 +515,12 @@ def add_incident_worknote_endpoint(incident_id: str, request: WorknoteCreateRequ
 
 
 @app.get("/api/kb/search", tags=["Knowledge Base"])
-def search_kb(query: str, top_k: int = 5):
+def search_kb(query: str, top_k: int = 3):
     try:
-        results = vector_interface.search_kb_chunks(query=query, top_k=top_k, similarity_threshold=0.35)
-        return {"query": query, "count": len(results), "results": results}
+        citations, _ = vector_interface.search_kb_chunks_balanced(
+            query=query, limit=min(max(1, top_k), 6), similarity_threshold=0.20
+        )
+        return {"query": query, "count": len(citations), "results": citations}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

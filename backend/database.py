@@ -251,16 +251,13 @@ class SQLInterface:
 class VectorInterface:
     """Performs 768-dim semantic search across SRE SOPs and historical incidents via pgvector."""
 
-    def search_kb_chunks(
+    def _query_by_vector(
         self,
-        query: str,
-        top_k: int = 5,
-        similarity_threshold: float = 0.40,
+        query_embedding: List[float],
+        top_k: int,
+        similarity_threshold: float,
         source_type: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Embed the query via gemini-embedding-001 (768d) and rank matching chunks in incident.kb_chunks."""
-        query_embedding = generate_embedding(query, task_type="RETRIEVAL_QUERY")
-
         base_sql = """
             SELECT
                 chunk_id,
@@ -275,7 +272,6 @@ class VectorInterface:
             ORDER BY embedding <=> %s::vector
             LIMIT %s;
         """
-
         try:
             with get_connection() as conn:
                 with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -301,15 +297,103 @@ class VectorInterface:
                 results.append(
                     {
                         "chunk_id": r["chunk_id"],
+                        "id": r["source_id"],
                         "source_type": r["source_type"],
                         "source_id": r["source_id"],
                         "title": r["title"],
+                        "snippet": (r["chunk_text"] or "")[:220],
                         "chunk_text": r["chunk_text"],
                         "metadata": r["metadata"] or {},
                         "similarity": round(sim, 4),
+                        "similarity_score": round(sim * 100, 1),
                     }
                 )
         return results
+
+    def search_kb_chunks(
+        self,
+        query: str,
+        top_k: int = 6,
+        similarity_threshold: float = 0.20,
+        source_type: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Embed the query via gemini-embedding-001 (768d) and rank matching chunks in incident.kb_chunks."""
+        query_embedding = generate_embedding(query, task_type="RETRIEVAL_QUERY")
+        return self._query_by_vector(query_embedding, top_k, similarity_threshold, source_type=source_type)
+
+    def search_kb_chunks_balanced(
+        self,
+        query: str,
+        limit: int = 3,
+        similarity_threshold: float = 0.20,
+        exclude_id: Optional[str] = None,
+    ) -> tuple:
+        """
+        Return (top_citations, all_matches) ensuring both SOP manuals and historical INCIDENTs
+        are surfaced even when one source dominates exact matches.
+        """
+        query_embedding = generate_embedding(query, task_type="RETRIEVAL_QUERY")
+        sop_hits = self._query_by_vector(query_embedding, top_k=4, similarity_threshold=similarity_threshold, source_type="SOP")
+        inc_hits = self._query_by_vector(query_embedding, top_k=6, similarity_threshold=similarity_threshold, source_type="INCIDENT")
+
+        if exclude_id:
+            inc_hits = [h for h in inc_hits if h["source_id"].lower() != exclude_id.lower()]
+
+        # Pick balanced multi-source top `limit` (e.g. top SOP + top INCIDENTs, sorted by similarity)
+        chosen: List[Dict[str, Any]] = []
+        seen = set()
+        if sop_hits and inc_hits and limit >= 2:
+            chosen.append(sop_hits[0])
+            seen.add(("SOP", sop_hits[0]["source_id"]))
+            chosen.append(inc_hits[0])
+            seen.add(("INCIDENT", inc_hits[0]["source_id"]))
+
+        combined = sorted(sop_hits + inc_hits, key=lambda x: x["similarity"], reverse=True)
+        for item in combined:
+            key = (item["source_type"], item["source_id"])
+            if key not in seen and len(chosen) < limit:
+                chosen.append(item)
+                seen.add(key)
+
+        chosen.sort(key=lambda x: x["similarity"], reverse=True)
+        citations = [
+            {
+                "id": c["source_id"],
+                "source_id": c["source_id"],
+                "source_type": c["source_type"],
+                "title": c["title"],
+                "snippet": c["snippet"],
+                "similarity": c["similarity"],
+                "similarity_score": c["similarity_score"],
+                "metadata": c.get("metadata", {}),
+            }
+            for c in chosen[:limit]
+        ]
+        return citations, combined[:6]
+
+    @staticmethod
+    def citations_from_sql_rows(rows: List[Dict[str, Any]], limit: int = 3) -> List[Dict[str, Any]]:
+        """Build citation cards from SQL rows when incident records are returned."""
+        items: List[Dict[str, Any]] = []
+        for r in rows:
+            inc_id = r.get("incident_id")
+            if not inc_id:
+                continue
+            items.append(
+                {
+                    "id": inc_id,
+                    "source_id": inc_id,
+                    "source_type": "INCIDENT",
+                    "title": r.get("short_description") or inc_id,
+                    "snippet": (r.get("resolution") or r.get("description") or f"State: {r.get('state', 'N/A')}")[:220],
+                    "similarity": 1.0,
+                    "similarity_score": 100.0,
+                    "metadata": {"state": r.get("state"), "category": r.get("category")},
+                }
+            )
+            if len(items) >= limit:
+                break
+        return items
 
 
 class ConversationInterface:

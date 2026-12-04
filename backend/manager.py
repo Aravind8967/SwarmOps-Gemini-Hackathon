@@ -88,14 +88,21 @@ class Manager:
             or any(w in standalone_q.lower() for w in ["count", "how many", "who opened", "when opened"])
         ):
             raw_result = sql_interface.sql_assistent(standalone_q)
-            return self.draft_answer(standalone_q, raw_result)
+            cites = vector_interface.citations_from_sql_rows(raw_result, limit=3)
+            if not cites:
+                cites, _ = vector_interface.search_kb_chunks_balanced(
+                    standalone_q, limit=3, similarity_threshold=0.20
+                )
+            return self.draft_answer(standalone_q, raw_result), cites
         if sub_route == "VECTOR":
-            raw_result = vector_interface.search_kb_chunks(standalone_q, top_k=5, similarity_threshold=0.40)
-            return self.draft_answer(standalone_q, raw_result)
+            citations, all_matches = vector_interface.search_kb_chunks_balanced(
+                standalone_q, limit=3, similarity_threshold=0.20
+            )
+            return self.draft_answer(standalone_q, all_matches), citations
         if sub_route == "GENERAL":
-            return self.general(standalone_q)
+            return self.general(standalone_q), []
         raw_result = sql_interface.sql_assistent(standalone_q)
-        return self.draft_answer(standalone_q, raw_result)
+        return self.draft_answer(standalone_q, raw_result), vector_interface.citations_from_sql_rows(raw_result, limit=3)
 
     def general(self, question):
         """Answer general SRE/DevOps questions directly using Gemini 3.5 Flash."""
@@ -104,6 +111,7 @@ class Manager:
                 prompt=question,
                 system_instruction=(
                     "You are SwarmOps AI, a precise infrastructure and SRE assistant running on Vertex AI. "
+                    "Respond ONLY in English (or Hinglish/Tanglish if the user wrote in Hinglish/Tanglish). "
                     "Keep answers factual, concise, and helpful."
                 ),
                 temperature=0.2,
@@ -122,6 +130,7 @@ class Manager:
                 prompt=f"Question: {question}\nDatabase / KB Result: {raw_result}",
                 system_instruction=(
                     "You are SwarmOps AI, a precise infrastructure engineering assistant. "
+                    "Respond ONLY in English (or Hinglish/Tanglish if the user wrote in Hinglish/Tanglish). "
                     "Use ONLY the provided database/KB results to write a concise, well-formatted Markdown answer. "
                     "Cite exact incident IDs (e.g. INC20260465) or SOP IDs (e.g. SOP-K8S-01) when present. "
                     "Do NOT hallucinate details."
@@ -134,28 +143,36 @@ class Manager:
             return f"Error drafting answer: {e}"
 
     def chat(self, user_id, question, conversation_id=None):
-        """Classify, execute, persist, and return (answer, route) for a text chat turn."""
+        """Classify, execute, persist, and return (answer, route, citations) for a text chat turn."""
         history = conversation.get_last_messages(user_id, limit=5, conversation_id=conversation_id)
         route = self.classify_query(question, history)
+        citations = []
 
         if route == "SQL":
             raw_result = sql_interface.sql_assistent(question)
+            citations = vector_interface.citations_from_sql_rows(raw_result, limit=3)
+            if not citations:
+                citations, _ = vector_interface.search_kb_chunks_balanced(
+                    question, limit=3, similarity_threshold=0.20
+                )
             answer = (
                 "No relevant incident data found in the database matching your query."
                 if not raw_result
                 else self.draft_answer(question, raw_result)
             )
         elif route == "VECTOR":
-            raw_result = vector_interface.search_kb_chunks(question, top_k=5, similarity_threshold=0.40)
+            citations, all_matches = vector_interface.search_kb_chunks_balanced(
+                question, limit=3, similarity_threshold=0.20
+            )
             answer = (
                 "No matching SOPs or historical incidents found."
-                if not raw_result
-                else self.draft_answer(question, raw_result)
+                if not all_matches
+                else self.draft_answer(question, all_matches)
             )
         elif route == "GENERAL":
             answer = self.general(question)
         elif route == "FOLLOW_UP":
-            answer = self.follow_up(question, history)
+            answer, citations = self.follow_up(question, history)
         elif route == "INVALID":
             answer = (
                 "Text chat is read-only for safety. To propose and safely apply incident updates "
@@ -179,4 +196,4 @@ class Manager:
             source="text",
             route=route,
         )
-        return answer, route
+        return answer, route, citations

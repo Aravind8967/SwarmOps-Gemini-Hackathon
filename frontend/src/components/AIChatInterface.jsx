@@ -54,6 +54,7 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
   const wsRef = useRef(null);
   const audioRef = useRef(null);
   const messagesEndRef = useRef(null);
+  const lastBargeTsRef = useRef(0);
 
   useEffect(() => {
     if (user?.user_id) {
@@ -127,7 +128,10 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
         setConversations((prev) => [data.conversation, ...prev]);
         setActiveConvId(data.conversation.conversation_id);
         setCitations([]);
+        setCitationQuery('');
         setPendingProposal(null);
+        setLatencyMs(null);
+        setBargeInCount(0);
       }
     } catch (err) {
       console.error('Failed to create conversation:', err);
@@ -232,6 +236,11 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
             content: 'Conversation cleared. Type a question or press **Alt + M** to speak.',
           },
         ]);
+        setCitations([]);
+        setCitationQuery('');
+        setPendingProposal(null);
+        setLatencyMs(null);
+        setBargeInCount(0);
       }
     } catch (err) {
       console.error('Error clearing history:', err);
@@ -325,16 +334,32 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
               setConnState('connected');
             }
             break;
-          case 'clear_audio':
+          case 'clear_audio': {
             engine.clearAudio();
+            const now = Date.now();
+            if (now - lastBargeTsRef.current > 150) {
+              lastBargeTsRef.current = now;
+              setBargeInCount((c) => c + 1);
+              setBargeInFlash(true);
+              setTimeout(() => setBargeInFlash(false), 1200);
+            }
             break;
-          case 'barge_in':
-            setBargeInCount(msg.count || 1);
-            setBargeInFlash(true);
-            setTimeout(() => setBargeInFlash(false), 1200);
+          }
+          case 'barge_in': {
+            const now = Date.now();
+            if (now - lastBargeTsRef.current > 150) {
+              lastBargeTsRef.current = now;
+              setBargeInCount((c) => c + 1);
+              setBargeInFlash(true);
+              setTimeout(() => setBargeInFlash(false), 1200);
+            }
             break;
+          }
+          case 'telemetry':
           case 'latency_ms':
-            setLatencyMs(msg.ms);
+            if (msg.latency_ms != null || msg.ms != null) {
+              setLatencyMs(msg.latency_ms ?? msg.ms);
+            }
             break;
           case 'transcript':
             appendTranscriptChunk(msg.role, msg.text, msg.finished, msg.source || 'voice');
@@ -349,8 +374,10 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
             setActiveTools(msg.status === 'running' ? msg.tools || [] : []);
             break;
           case 'citations':
-            setCitationQuery(msg.query || '');
-            setCitations(msg.items || []);
+            if (Array.isArray(msg.items) && msg.items.length > 0) {
+              setCitationQuery(msg.query || '');
+              setCitations(msg.items.slice(0, 3));
+            }
             break;
           case 'proposal_diff':
             setPendingProposal(msg.proposal || null);
@@ -466,6 +493,13 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
       if (!res.ok) throw new Error('Failed to reach SwarmOps Vertex AI backend');
 
       const data = await res.json();
+      if (data.telemetry?.latency_ms != null || data.latency_ms != null) {
+        setLatencyMs(data.telemetry?.latency_ms ?? data.latency_ms);
+      }
+      if (Array.isArray(data.citations) && data.citations.length > 0) {
+        setCitationQuery(questionText);
+        setCitations(data.citations.slice(0, 3));
+      }
       setMessages((prev) => [
         ...prev,
         {
@@ -859,28 +893,35 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
               </div>
             ) : (
               <div className="citation-list">
-                {citations.map((c, idx) => (
-                  <div key={`${c.source_id}-${idx}`} className="citation-item">
-                    <div className="citation-top">
-                      <span className={`source-tag ${c.source_type === 'SOP' ? 'sop' : 'inc'}`}>
-                        {c.source_type}
-                      </span>
-                      {c.source_type === 'INCIDENT' ? (
-                        <button
-                          className="citation-link"
-                          onClick={() => onSelectIncident?.(c.source_id)}
-                        >
-                          {c.source_id}
-                        </button>
-                      ) : (
-                        <strong style={{ fontSize: '0.78rem', color: '#c4b5fd' }}>{c.source_id}</strong>
-                      )}
-                      <span className="sim-badge">{Math.round((c.similarity || 0) * 100)}% match</span>
+                {citations.slice(0, 3).map((c, idx) => {
+                  const cid = c.id || c.source_id;
+                  const simPct =
+                    c.similarity_score != null
+                      ? Math.round(c.similarity_score)
+                      : Math.round((c.similarity || 0) * 100);
+                  return (
+                    <div key={`${cid}-${idx}`} className="citation-item">
+                      <div className="citation-top">
+                        <span className={`source-tag ${c.source_type === 'SOP' ? 'sop' : 'inc'}`}>
+                          {c.source_type}
+                        </span>
+                        {c.source_type === 'INCIDENT' ? (
+                          <button
+                            className="citation-link"
+                            onClick={() => onSelectIncident?.(cid)}
+                          >
+                            {cid}
+                          </button>
+                        ) : (
+                          <strong style={{ fontSize: '0.78rem', color: '#c4b5fd' }}>{cid}</strong>
+                        )}
+                        <span className="sim-badge">{simPct}% match</span>
+                      </div>
+                      <div className="citation-title">{c.title}</div>
+                      <div className="citation-snippet">{c.snippet}</div>
                     </div>
-                    <div className="citation-title">{c.title}</div>
-                    <div className="citation-snippet">{c.snippet}</div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

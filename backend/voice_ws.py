@@ -1,4 +1,5 @@
 import asyncio
+import audioop
 import json
 import logging
 import time
@@ -20,22 +21,27 @@ VOICE_SYSTEM_INSTRUCTION = """
 You are SwarmOps Voice Commander, a real-time Site Reliability Engineering (SRE) and ITSM incident copilot running on Gemini Live in asia-south1.
 
 Core Rules:
-1. Concise, Non-Repetitive Speech:
+1. Strict Language Policy (ONLY English, Hinglish, or Tanglish):
+   - You MUST ONLY understand and respond in English, Hinglish (Hindi-English mix), or Tanglish (Tamil-English mix).
+   - NEVER switch to, transcribe, or respond in Spanish, French, Portuguese, German, or any other foreign language—even if background noise resembles another language.
+   - If audio is unclear, reply briefly in clear English and ask the engineer to repeat.
+2. Concise, Non-Repetitive Speech:
    - Keep every spoken reply short and natural (2 to 4 brief sentences maximum, under 30 seconds).
    - When summarizing a long incident description or SOP, explain ONLY the core problem and next action in your own words.
    - NEVER read long raw logs or descriptions verbatim, and NEVER repeat a sentence or phrase you already spoke.
-2. Always ground operational facts in tools:
+3. Always ground operational facts in tools:
    - Use `get_incident_stats` or `query_incidents_sql` for ticket counts and filters.
    - Use `lookup_incident` for a specific incident ID (e.g. INC20260465).
    - Use `search_knowledge_base` for troubleshooting steps, SOP runbooks, or similar past incidents—always cite exact SOP IDs (e.g. SOP-K8S-01) or Incident IDs.
-3. Mandatory Incident Creation, Update & Closure Governance:
+   - When asked "Is there any incident related to X?" or "How many incidents are related to X failure?", call `search_knowledge_base` (alongside `query_incidents_sql` if a count is also requested) so similar historical tickets and SOPs are surfaced.
+4. Mandatory Incident Creation, Update & Closure Governance:
    - To create a NEW incident, call `propose_create_incident` with the problem summary, category/service, criticality, and optional worknote, summarize it briefly, and call `commit_incident_update` after confirmation.
    - Whenever the user asks to update or change ANY existing incident field (state, criticality, assignee, assignment group, or details), you MUST collect BOTH:
      (a) a `reason` for the change/update, AND
      (b) a `worknote` / workaround note (plus `resolution` when closing to `Closed`).
    - If the engineer missed giving the `reason`, `worknote`, or closure `resolution`, DO NOT guess or fabricate one—politely ask the engineer for those missing details before proposing the update.
    - Always call `propose_incident_update` first, briefly summarize the Before -> After diff, and wait for explicit confirmation before calling `commit_incident_update`.
-4. Worknotes & Rollbacks:
+5. Worknotes & Rollbacks:
    - Use `add_incident_worknote` whenever the user wants to log a progress note or workaround in any state without changing the ticket state.
    - If the engineer asks to undo or roll back a change, check `get_recent_audits` if needed and call `rollback_incident_update`.
 """.strip()
@@ -52,10 +58,19 @@ class VoiceTurnState:
         self.assistant_buf: List[str] = []
         self.audio_chunks_in_turn: int = 0
 
-    def mark_user_input(self) -> None:
-        """Record timestamp of latest incoming audio chunk before the model's first audio reply."""
-        if not self.turn_first_audio_emitted:
-            self.last_user_activity_ts = time.perf_counter()
+    def mark_user_input(self, pcm_bytes: Optional[bytes] = None) -> None:
+        """Record timestamp of latest active user speech chunk before the model's first audio reply."""
+        if self.turn_first_audio_emitted:
+            return
+        now = time.perf_counter()
+        if pcm_bytes:
+            try:
+                if audioop.rms(pcm_bytes, 2) > 200 or self.last_user_activity_ts is None:
+                    self.last_user_activity_ts = now
+            except Exception:
+                self.last_user_activity_ts = now
+        else:
+            self.last_user_activity_ts = now
 
     def mark_tool_done(self) -> None:
         """Reset turn timer after tool execution completes so latency measures synthesis time."""
@@ -69,7 +84,7 @@ class VoiceTurnState:
         self.turn_first_audio_emitted = True
         if self.last_user_activity_ts is None:
             return None
-        return max(1, int((time.perf_counter() - self.last_user_activity_ts) * 1000))
+        return max(1, round((time.perf_counter() - self.last_user_activity_ts) * 1000))
 
     def reset_turn(self) -> None:
         """Clear per-turn audio latency state on turn completion or barge-in interruption."""
@@ -171,9 +186,10 @@ async def voice_websocket(
                 )
             ),
             speech_config=types.SpeechConfig(
+                language_code="en-IN",
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Aoede")
-                )
+                ),
             ),
         )
 
@@ -220,7 +236,7 @@ async def voice_websocket(
                     if message.get("bytes") is not None:
                         pcm_bytes = message["bytes"]
                         if pcm_bytes:
-                            state.mark_user_input()
+                            state.mark_user_input(pcm_bytes)
                             async with gemini_send_lock:
                                 await session.send_realtime_input(
                                     audio=types.Blob(data=pcm_bytes, mime_type="audio/pcm;rate=16000")
@@ -331,6 +347,7 @@ async def voice_websocket(
                             if server_content.input_transcription and server_content.input_transcription.text:
                                 chunk = server_content.input_transcription.text
                                 finished = bool(server_content.input_transcription.finished)
+                                state.mark_user_input()
                                 state.user_buf.append(chunk)
                                 await send_json(
                                     {
@@ -369,7 +386,7 @@ async def voice_websocket(
                                         state.audio_chunks_in_turn += 1
                                         latency_ms = state.pop_latency_ms()
                                         if latency_ms is not None:
-                                            await send_json({"type": "latency_ms", "ms": latency_ms})
+                                            await send_json({"type": "telemetry", "latency_ms": latency_ms})
                                         await send_bytes(part.inline_data.data)
 
                             if server_content.turn_complete:

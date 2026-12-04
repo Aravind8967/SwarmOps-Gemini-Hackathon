@@ -232,20 +232,27 @@ class ITSMToolExecutor:
                 if not inc:
                     return {"status": "not_found", "error": f"Incident {inc_id} not found"}, hud_events
                 worknotes = incident_interface.get_worknotes(inc["incident_id"])
+                primary_citation = {
+                    "id": inc["incident_id"],
+                    "source_type": "INCIDENT",
+                    "source_id": inc["incident_id"],
+                    "title": inc["short_description"],
+                    "snippet": (inc.get("resolution") or inc.get("description") or "")[:220],
+                    "similarity": 1.0,
+                    "similarity_score": 100.0,
+                    "metadata": {"state": inc.get("state"), "category": inc.get("category")},
+                }
+                related_citations, _ = vector_interface.search_kb_chunks_balanced(
+                    inc["short_description"],
+                    limit=2,
+                    similarity_threshold=0.20,
+                    exclude_id=inc["incident_id"],
+                )
                 hud_events.append(
                     {
                         "type": "citations",
                         "query": inc_id,
-                        "items": [
-                            {
-                                "source_type": "INCIDENT",
-                                "source_id": inc["incident_id"],
-                                "title": inc["short_description"],
-                                "snippet": (inc.get("resolution") or inc.get("description") or "")[:240],
-                                "similarity": 1.0,
-                                "state": inc.get("state"),
-                            }
-                        ],
+                        "items": [primary_citation] + related_citations[:2],
                     }
                 )
                 # Return concise summary fields to prevent voice repetition loops on very long descriptions
@@ -259,25 +266,38 @@ class ITSMToolExecutor:
             if name == "query_incidents_sql":
                 question = str(args.get("question", "")).strip()
                 rows = sql_interface.sql_assistent(question, limit=12)
+                citations = vector_interface.citations_from_sql_rows(rows, limit=3)
+                if not citations:
+                    # Aggregate/COUNT SQL queries (e.g. "how many CI/CD failure incidents?") also surface top-3 similar KB matches
+                    citations, _ = vector_interface.search_kb_chunks_balanced(
+                        question, limit=3, similarity_threshold=0.20
+                    )
+                if citations:
+                    hud_events.append({"type": "citations", "query": question, "items": citations})
                 return {"status": "ok", "count": len(rows), "rows": rows}, hud_events
 
             if name == "search_knowledge_base":
                 query = str(args.get("query", "")).strip()
-                top_k = int(args.get("top_k") or 4)
-                chunks = vector_interface.search_kb_chunks(query, top_k=top_k, similarity_threshold=0.35)
-                citations = [
-                    {
-                        "source_type": c["source_type"],
-                        "source_id": c["source_id"],
-                        "title": c["title"],
-                        "snippet": c["chunk_text"][:260],
-                        "similarity": c["similarity"],
-                        "metadata": c.get("metadata", {}),
-                    }
-                    for c in chunks
-                ]
-                hud_events.append({"type": "citations", "query": query, "items": citations})
-                return {"status": "ok", "matches": citations}, hud_events
+                citations, all_matches = vector_interface.search_kb_chunks_balanced(
+                    query,
+                    limit=3,
+                    similarity_threshold=0.20,
+                )
+                if citations:
+                    hud_events.append({"type": "citations", "query": query, "items": citations})
+                return {
+                    "status": "ok",
+                    "matches": [
+                        {
+                            "id": m["source_id"],
+                            "source_type": m["source_type"],
+                            "title": m["title"],
+                            "snippet": m["snippet"],
+                            "similarity_score": m["similarity_score"],
+                        }
+                        for m in all_matches
+                    ],
+                }, hud_events
 
             if name == "propose_incident_update":
                 inc_id = str(args.get("incident_id", "")).strip()
