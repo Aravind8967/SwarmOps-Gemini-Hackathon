@@ -1,7 +1,7 @@
 import React from 'react';
-import { ShieldAlert, LogOut, Compass } from 'lucide-react';
+import { ShieldAlert, LogOut, Compass, PlusCircle } from 'lucide-react';
 
-export default function Header({ user, onLogout, onStartTour }) {
+export default function Header({ user, onLogout, onStartTour, onCreateIncident }) {
   return (
     <header className="app-header">
       <div className="brand-section">
@@ -16,6 +16,17 @@ export default function Header({ user, onLogout, onStartTour }) {
           <div className="status-dot"></div>
           <span>Vertex AI · asia-south1</span>
         </div>
+
+        {onCreateIncident && (
+          <button
+            className="btn-new-incident"
+            onClick={onCreateIncident}
+            title="Manually create a new incident ticket"
+          >
+            <PlusCircle size={15} />
+            <span>New Incident</span>
+          </button>
+        )}
 
         {onStartTour && (
           <button className="btn-tour" onClick={onStartTour} title="Launch interactive component tour">

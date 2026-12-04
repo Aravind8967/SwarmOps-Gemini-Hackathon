@@ -81,7 +81,9 @@ def get_voice_tool_declarations() -> List[types.Tool]:
             name="propose_incident_update",
             description=(
                 "Prepare a safe dry-run Before/After diff for updating an incident ticket WITHOUT applying it yet. "
-                "Always call this first and ask the engineer for confirmation before calling commit_incident_update."
+                "MANDATORY RULES: (1) EVERY incident update or state change REQUIRES both 'reason' AND 'worknote'. "
+                "(2) Closing ('Closed') ALSO REQUIRES 'resolution' (workaround or permanent fix). "
+                "If the engineer missed giving 'reason' or 'worknote' (or 'resolution' when closing), ask them first."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
@@ -97,11 +99,40 @@ def get_voice_tool_declarations() -> List[types.Tool]:
                     ),
                     "assignment_group": types.Schema(type=types.Type.STRING, description="Optional new assignment group"),
                     "assigned_to": types.Schema(type=types.Type.STRING, description="Optional new assignee name"),
-                    "resolution": types.Schema(type=types.Type.STRING, description="Optional resolution summary"),
+                    "worknote": types.Schema(
+                        type=types.Type.STRING,
+                        description="MANDATORY for all updates: worknote or workaround explaining the change",
+                    ),
+                    "resolution": types.Schema(
+                        type=types.Type.STRING,
+                        description="Required when state='Closed': workaround or resolution applied",
+                    ),
                     "root_cause_analysis": types.Schema(type=types.Type.STRING, description="Optional RCA summary"),
-                    "reason": types.Schema(type=types.Type.STRING, description="Short reason for the proposed change"),
+                    "reason": types.Schema(
+                        type=types.Type.STRING,
+                        description="MANDATORY for all updates: reason for updating or changing state",
+                    ),
                 },
-                required=["incident_id"],
+                required=["incident_id", "reason", "worknote"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="add_incident_worknote",
+            description=(
+                "Add a worknote or workaround note to an incident in ANY state without changing its state."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "incident_id": types.Schema(type=types.Type.STRING, description="Target incident ID"),
+                    "worknote": types.Schema(type=types.Type.STRING, description="Worknote or workaround text"),
+                    "note_type": types.Schema(
+                        type=types.Type.STRING,
+                        description="WORKNOTE or WORKAROUND",
+                    ),
+                    "reason": types.Schema(type=types.Type.STRING, description="Optional context or reason"),
+                },
+                required=["incident_id", "worknote"],
             ),
         ),
         types.FunctionDeclaration(
@@ -175,6 +206,7 @@ class ITSMToolExecutor:
                 inc = incident_interface.get_incident_by_id(inc_id)
                 if not inc:
                     return {"status": "not_found", "error": f"Incident {inc_id} not found"}, hud_events
+                worknotes = incident_interface.get_worknotes(inc["incident_id"])
                 hud_events.append(
                     {
                         "type": "citations",
@@ -191,7 +223,13 @@ class ITSMToolExecutor:
                         ],
                     }
                 )
-                return {"status": "ok", "incident": inc}, hud_events
+                # Return concise summary fields to prevent voice repetition loops on very long descriptions
+                compact_inc = dict(inc)
+                for text_col in ("description", "resolution", "root_cause_analysis"):
+                    if compact_inc.get(text_col) and len(compact_inc[text_col]) > 280:
+                        compact_inc[text_col] = compact_inc[text_col][:277] + "..."
+                compact_inc["recent_worknotes"] = worknotes[:3]
+                return {"status": "ok", "incident": compact_inc}, hud_events
 
             if name == "query_incidents_sql":
                 question = str(args.get("question", "")).strip()
@@ -218,6 +256,10 @@ class ITSMToolExecutor:
 
             if name == "propose_incident_update":
                 inc_id = str(args.get("incident_id", "")).strip()
+                current = incident_interface.get_incident_by_id(inc_id)
+                if not current:
+                    return {"status": "not_found", "error": f"Incident {inc_id} not found"}, hud_events
+
                 updates = {
                     k: args.get(k)
                     for k in (
@@ -228,14 +270,44 @@ class ITSMToolExecutor:
                         "resolution",
                         "root_cause_analysis",
                     )
-                    if args.get(k) is not None
+                    if args.get(k) is not None and str(args.get(k)).strip() != ""
                 }
-                reason = str(args.get("reason") or "Voice Copilot proposed update")
+                reason = str(args.get("reason") or "").strip()
+                worknote = str(args.get("worknote") or "").strip()
+
+                # Enforce mandatory reason & worknote on EVERY incident update/change
+                new_state = updates.get("state")
+                missing = []
+                if not reason:
+                    missing.append("reason for the update/state change")
+                if not worknote and not (new_state and new_state.lower() == "closed" and updates.get("resolution")):
+                    missing.append("worknote or workaround")
+                if new_state and new_state.lower() == "closed":
+                    if not updates.get("resolution") and not worknote:
+                        if "workaround note or resolution" not in missing:
+                            missing.append("resolution summary")
+                    elif not updates.get("resolution") and worknote:
+                        updates["resolution"] = worknote
+
+                if missing:
+                    return {
+                        "status": "missing_required_fields",
+                        "incident_id": current["incident_id"],
+                        "current_state": current["state"],
+                        "requested_state": new_state or current["state"],
+                        "missing_fields": missing,
+                        "instruction": (
+                            f"Do NOT propose yet. Politely ask the engineer to provide: "
+                            f"{' and '.join(missing)} before updating the incident."
+                        ),
+                    }, hud_events
+
                 proposal = audit_interface.build_proposal(
                     incident_id=inc_id,
                     updates=updates,
                     actor=self.actor,
-                    reason=reason,
+                    reason=reason or "Voice Copilot proposed update",
+                    worknote=worknote,
                 )
                 proposal_id = f"prop_{uuid.uuid4().hex[:8]}"
                 proposal["proposal_id"] = proposal_id
@@ -249,8 +321,22 @@ class ITSMToolExecutor:
                     "incident_id": proposal["incident_id"],
                     "before": proposal["before"],
                     "after": proposal["after"],
-                    "instruction": "Read the proposed changes to the engineer and ask for confirmation before committing.",
+                    "instruction": "Briefly state the proposed changes and ask for confirmation before committing.",
                 }, hud_events
+
+            if name == "add_incident_worknote":
+                inc_id = str(args.get("incident_id", "")).strip()
+                worknote = str(args.get("worknote", "")).strip()
+                note_type = str(args.get("note_type") or "WORKNOTE").strip().upper()
+                reason = str(args.get("reason") or "").strip() or None
+                entry = incident_interface.add_worknote(
+                    incident_id=inc_id,
+                    worknote=worknote,
+                    author=self.actor,
+                    note_type=note_type,
+                    reason=reason,
+                )
+                return {"status": "ok", "worknote": entry}, hud_events
 
             if name == "commit_incident_update":
                 proposal_id = str(args.get("proposal_id", "")).strip()

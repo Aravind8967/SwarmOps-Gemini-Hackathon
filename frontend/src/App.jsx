@@ -4,6 +4,7 @@ import AuthModal from './components/AuthModal';
 import StatCard from './components/StatCard';
 import IncidentsListModal from './components/IncidentsListModal';
 import IncidentDetailModal from './components/IncidentDetailModal';
+import IncidentFormModal from './components/IncidentFormModal';
 import AIChatInterface from './components/AIChatInterface';
 import GuidedTour from './components/GuidedTour';
 import { AlertCircle, Clock, AlertTriangle, CheckCircle } from 'lucide-react';
@@ -25,6 +26,7 @@ export default function App() {
   const [selectedState, setSelectedState] = useState(null);
   const [selectedStateTitle, setSelectedStateTitle] = useState('');
   const [selectedIncidentId, setSelectedIncidentId] = useState(null);
+  const [formModalState, setFormModalState] = useState(null); // null | { incident: null | obj }
   const [injectedPrompt, setInjectedPrompt] = useState(null);
   const [tourOpen, setTourOpen] = useState(false);
 
@@ -79,6 +81,7 @@ export default function App() {
         user={user}
         onLogout={handleLogout}
         onStartTour={() => setTourOpen(true)}
+        onCreateIncident={() => setFormModalState({ incident: null })}
       />
 
       <main className="dashboard-content">
@@ -117,7 +120,6 @@ export default function App() {
           />
         </div>
 
-        {/* Unified Voice + Text Chat + Conversations + Telemetry HUD */}
         <AIChatInterface
           user={user}
           promptInject={injectedPrompt}
@@ -138,8 +140,28 @@ export default function App() {
       {selectedIncidentId && (
         <IncidentDetailModal
           incidentId={selectedIncidentId}
+          user={user}
           onClose={() => setSelectedIncidentId(null)}
           onAskAI={handleAskAIFromDetail}
+          onEditIncident={(inc) => setFormModalState({ incident: inc })}
+          onDeleted={() => {
+            fetchStats();
+            setSelectedState(null);
+          }}
+        />
+      )}
+
+      {formModalState && (
+        <IncidentFormModal
+          incident={formModalState.incident}
+          user={user}
+          onClose={() => setFormModalState(null)}
+          onSaved={(saved) => {
+            fetchStats();
+            if (saved?.incident_id) {
+              setSelectedIncidentId(saved.incident_id);
+            }
+          }}
         />
       )}
 

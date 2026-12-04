@@ -160,6 +160,47 @@ class ProposalActionRequest(BaseModel):
     actor: str = Field(default="SRE Engineer")
 
 
+class IncidentCreateRequest(BaseModel):
+    incident_id: Optional[str] = None
+    short_description: str = Field(..., min_length=3)
+    description: Optional[str] = None
+    category: str = Field(default="Software")
+    subcategory: str = Field(default="Application")
+    service: str = Field(default="Platform")
+    assignment_group: str = Field(default="SRE Operations")
+    assigned_to: Optional[str] = None
+    criticality: int = Field(default=3, ge=1, le=4)
+    state: str = Field(default="Open")
+    resolution: Optional[str] = None
+    root_cause_analysis: Optional[str] = None
+    worknote: Optional[str] = None
+    actor: str = Field(default="SRE Engineer")
+
+
+class IncidentUpdateRequest(BaseModel):
+    short_description: Optional[str] = None
+    description: Optional[str] = None
+    category: Optional[str] = None
+    subcategory: Optional[str] = None
+    service: Optional[str] = None
+    assignment_group: Optional[str] = None
+    assigned_to: Optional[str] = None
+    criticality: Optional[int] = Field(default=None, ge=1, le=4)
+    state: Optional[str] = None
+    resolution: Optional[str] = None
+    root_cause_analysis: Optional[str] = None
+    reason: Optional[str] = None
+    worknote: Optional[str] = None
+    actor: str = Field(default="SRE Engineer")
+
+
+class WorknoteCreateRequest(BaseModel):
+    worknote: str = Field(..., min_length=1)
+    note_type: str = Field(default="WORKNOTE")
+    reason: Optional[str] = None
+    author: str = Field(default="SRE Engineer")
+
+
 # ============================================================
 # 5. API ENDPOINTS
 # ============================================================
@@ -342,10 +383,117 @@ def get_incidents_by_state(state: Optional[str] = None):
 
 @app.get("/api/incidents/{incident_id}", tags=["Incidents"])
 def get_incident_detail(incident_id: str):
+    """Fetch incident details along with its worknotes across all states."""
     incident = incident_interface.get_incident_by_id(incident_id=incident_id)
     if not incident:
         raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+    incident["worknotes"] = incident_interface.get_worknotes(incident["incident_id"])
     return incident
+
+
+@app.post("/api/incidents", tags=["Incidents"])
+def create_incident_manual(request: IncidentCreateRequest):
+    """Manually create a new incident ticket, embed in 768d pgvector, and log optional worknote."""
+    try:
+        created = incident_interface.create_incident(request.model_dump(), actor=request.actor)
+        created["worknotes"] = incident_interface.get_worknotes(created["incident_id"])
+        return {"status": "created", "incident": created}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to create incident: {str(e)}")
+
+
+@app.put("/api/incidents/{incident_id}", tags=["Incidents"])
+def update_incident_manual(incident_id: str, request: IncidentUpdateRequest):
+    """Manually update an incident with mandatory reason/worknote enforcement on state changes."""
+    current = incident_interface.get_incident_by_id(incident_id)
+    if not current:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+
+    updates = {
+        k: v
+        for k, v in request.model_dump().items()
+        if k not in {"reason", "worknote", "actor"} and v is not None
+    }
+    reason = (request.reason or "").strip()
+    worknote = (request.worknote or "").strip()
+    new_state = updates.get("state")
+
+    if not reason:
+        raise HTTPException(status_code=400, detail="Reason is mandatory when updating or changing an incident.")
+    if new_state and new_state.lower() == "closed":
+        if not (updates.get("resolution") or "").strip() and not worknote:
+            raise HTTPException(
+                status_code=400,
+                detail="Workaround note or resolution is mandatory when closing an incident.",
+            )
+        if not (updates.get("resolution") or "").strip() and worknote:
+            updates["resolution"] = worknote
+    elif not worknote:
+        raise HTTPException(
+            status_code=400,
+            detail="Worknote is mandatory when updating or changing an incident.",
+        )
+
+    try:
+        proposal = audit_interface.build_proposal(
+            incident_id=current["incident_id"],
+            updates=updates,
+            actor=request.actor,
+            reason=reason or "Manual dashboard update",
+            worknote=worknote,
+        )
+        audit_entry = audit_interface.commit_proposal(proposal, actor=request.actor)
+        updated = incident_interface.get_incident_by_id(current["incident_id"])
+        updated["worknotes"] = incident_interface.get_worknotes(current["incident_id"])
+        return {"status": "updated", "incident": updated, "audit_entry": audit_entry}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to update incident: {str(e)}")
+
+
+@app.delete("/api/incidents/{incident_id}", tags=["Incidents"])
+def delete_incident_manual(incident_id: str):
+    """Manually delete an incident ticket and remove its KB embedding."""
+    try:
+        deleted = incident_interface.delete_incident(incident_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+        return {"status": "deleted", "incident_id": incident_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to delete incident: {str(e)}")
+
+
+@app.get("/api/incidents/{incident_id}/worknotes", tags=["Incidents"])
+def list_incident_worknotes(incident_id: str):
+    """List common worknotes and state-change notes for an incident."""
+    try:
+        notes = incident_interface.get_worknotes(incident_id)
+        return {"incident_id": incident_id, "count": len(notes), "worknotes": notes}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/incidents/{incident_id}/worknotes", tags=["Incidents"])
+def add_incident_worknote_endpoint(incident_id: str, request: WorknoteCreateRequest):
+    """Add a worknote or workaround to an incident in any state."""
+    try:
+        entry = incident_interface.add_worknote(
+            incident_id=incident_id,
+            worknote=request.worknote,
+            author=request.author,
+            note_type=request.note_type,
+            reason=request.reason,
+        )
+        return {"status": "created", "worknote": entry}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/kb/search", tags=["Knowledge Base"])

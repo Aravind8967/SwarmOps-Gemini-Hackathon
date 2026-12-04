@@ -146,6 +146,29 @@ CREATE TABLE IF NOT EXISTS incident.incident_audit (
 CREATE INDEX IF NOT EXISTS idx_audit_incident_id ON incident.incident_audit(incident_id);
 CREATE INDEX IF NOT EXISTS idx_audit_created_at ON incident.incident_audit(created_at DESC);
 
+-- Table: incident.incident_worknotes (common across all states + state-change reasons)
+CREATE TABLE IF NOT EXISTS incident.incident_worknotes (
+    note_id BIGSERIAL PRIMARY KEY,
+    incident_id VARCHAR(30) NOT NULL,
+    note_type VARCHAR(30) NOT NULL DEFAULT 'WORKNOTE',
+    state_at_entry VARCHAR(50),
+    reason TEXT,
+    worknote TEXT NOT NULL,
+    author VARCHAR(100) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT fk_worknotes_incident
+        FOREIGN KEY (incident_id)
+        REFERENCES incident.incidents(incident_id)
+        ON DELETE CASCADE,
+
+    CONSTRAINT chk_worknote_type
+        CHECK (note_type IN ('WORKNOTE', 'STATE_CHANGE', 'WORKAROUND', 'RESOLUTION'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_worknotes_incident_created
+    ON incident.incident_worknotes(incident_id, created_at DESC, note_id DESC);
+
 -- Create Roles
 DO $$ 
 BEGIN

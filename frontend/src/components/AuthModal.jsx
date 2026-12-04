@@ -63,7 +63,7 @@ export default function AuthModal({ onLogin }) {
   return (
     <div className="auth-container">
       <div className="auth-card">
-        <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '16px' }}>
+        <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '14px' }}>
           <div className="brand-logo" style={{ width: '48px', height: '48px' }}>
             <ShieldAlert size={28} />
           </div>
@@ -76,24 +76,9 @@ export default function AuthModal({ onLogin }) {
             : 'Vertex AI (asia-south1) Incident Operations'}
         </p>
 
-        {/* One-Click Demo Reviewer Login */}
-        <button
-          type="button"
-          className="btn-demo-login"
-          onClick={handleDemoLogin}
-          disabled={loading}
-        >
-          <Sparkles size={16} />
-          <span>Demo Reviewer Login (Instant + Guided Tour)</span>
-        </button>
-
-        <div className="auth-divider">
-          <span>or sign in with credentials</span>
-        </div>
-
         {error && <div className="error-banner">{error}</div>}
 
-        <form onSubmit={handleSubmit} className="auth-form">
+        <form onSubmit={handleSubmit} className="auth-form" style={{ marginTop: '14px' }}>
           <div className="form-group">
             <label className="form-label">Username</label>
             <div className="input-wrapper">
@@ -144,6 +129,20 @@ export default function AuthModal({ onLogin }) {
             {loading ? 'Processing...' : isSignUp ? 'Sign Up' : 'Log In'}
           </button>
         </form>
+
+        <div className="auth-divider">
+          <span>or</span>
+        </div>
+
+        <button
+          type="button"
+          className="btn-demo-login"
+          onClick={handleDemoLogin}
+          disabled={loading}
+        >
+          <Sparkles size={15} />
+          <span>Demo Login (Guided Tour)</span>
+        </button>
 
         <div className="auth-toggle">
           {isSignUp ? 'Already have an account?' : "Don't have an account?"}

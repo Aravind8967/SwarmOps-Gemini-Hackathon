@@ -24,6 +24,10 @@ MUTABLE_FIELDS = {
     "resolution",
     "root_cause_analysis",
     "short_description",
+    "description",
+    "category",
+    "subcategory",
+    "service",
 }
 SNAPSHOT_COLUMNS = (
     "incident_id, state, criticality, criticality_description, "
@@ -121,6 +125,20 @@ def ensure_schema() -> None:
     );
     CREATE INDEX IF NOT EXISTS idx_audit_incident_id ON incident.incident_audit(incident_id);
     CREATE INDEX IF NOT EXISTS idx_audit_created_at ON incident.incident_audit(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS incident.incident_worknotes (
+        note_id BIGSERIAL PRIMARY KEY,
+        incident_id VARCHAR(30) NOT NULL REFERENCES incident.incidents(incident_id) ON DELETE CASCADE,
+        note_type VARCHAR(30) NOT NULL DEFAULT 'WORKNOTE',
+        state_at_entry VARCHAR(50),
+        reason TEXT,
+        worknote TEXT NOT NULL,
+        author VARCHAR(100) NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT chk_worknote_type CHECK (note_type IN ('WORKNOTE', 'STATE_CHANGE', 'WORKAROUND', 'RESOLUTION'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_worknotes_incident_created
+        ON incident.incident_worknotes(incident_id, created_at DESC, note_id DESC);
     """
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -635,6 +653,202 @@ class IncidentInterface:
                 row = cursor.fetchone()
                 return _serialize_row(dict(row)) if row else None
 
+    def _build_doc_text(self, inc: Dict[str, Any]) -> str:
+        return (
+            f"Incident ID: {inc['incident_id']}\n"
+            f"Problem: {inc.get('short_description', '')}\n"
+            f"Description: {inc.get('description') or ''}\n"
+            f"Category: {inc.get('category') or ''} > {inc.get('subcategory') or ''}\n"
+            f"Service: {inc.get('service') or ''}\n"
+            f"Assignment Group: {inc.get('assignment_group') or ''}\n"
+            f"State: {inc.get('state', 'Open')}\n"
+            f"Root Cause: {inc.get('root_cause_analysis') or 'Not available'}\n"
+            f"Resolution: {inc.get('resolution') or 'Not available'}"
+        )
+
+    def _sync_kb_embedding(self, cur, incident_row: Dict[str, Any]) -> None:
+        """Recompute 768-dim Gemini embedding and upsert into incident.incidents and incident.kb_chunks."""
+        doc_text = self._build_doc_text(incident_row)
+        vec = generate_embedding(doc_text, task_type="RETRIEVAL_DOCUMENT")
+        cur.execute(
+            "UPDATE incident.incidents SET document_text = %s, embedding = %s WHERE incident_id = %s;",
+            (doc_text, vec, incident_row["incident_id"]),
+        )
+        cur.execute(
+            """
+            INSERT INTO incident.kb_chunks (source_type, source_id, title, chunk_text, metadata, embedding)
+            VALUES ('INCIDENT', %s, %s, %s, %s::jsonb, %s)
+            ON CONFLICT (source_type, source_id) DO UPDATE SET
+                title = EXCLUDED.title,
+                chunk_text = EXCLUDED.chunk_text,
+                metadata = EXCLUDED.metadata,
+                embedding = EXCLUDED.embedding;
+            """,
+            (
+                incident_row["incident_id"],
+                incident_row["short_description"],
+                doc_text,
+                json.dumps(
+                    {
+                        "category": incident_row.get("category"),
+                        "subcategory": incident_row.get("subcategory"),
+                        "service": incident_row.get("service"),
+                        "state": incident_row.get("state"),
+                        "criticality": incident_row.get("criticality"),
+                        "assignment_group": incident_row.get("assignment_group"),
+                    }
+                ),
+                vec,
+            ),
+        )
+
+    def create_incident(self, payload: Dict[str, Any], actor: str = "SRE Engineer") -> Dict[str, Any]:
+        """Manually create a new incident ticket, embed it in 768d pgvector, and log optional initial worknote."""
+        state = next(
+            (s for s in ALLOWED_STATES if s.lower() == str(payload.get("state", "Open")).strip().lower()),
+            "Open",
+        )
+        crit = int(payload.get("criticality") or 3)
+        if crit < 1 or crit > 4:
+            raise ValueError("Criticality must be between 1 and 4.")
+        crit_desc = CRITICALITY_LABELS[crit]
+
+        with get_connection() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                inc_id = (payload.get("incident_id") or "").strip().upper()
+                if not inc_id:
+                    cur.execute("SELECT COALESCE(MAX(id), 0) + 1 AS next_num FROM incident.incidents;")
+                    next_num = cur.fetchone()["next_num"]
+                    inc_id = f"INC2026{500 + next_num:04d}"
+
+                cur.execute(
+                    """
+                    INSERT INTO incident.incidents (
+                        incident_id, short_description, description, category, subcategory,
+                        assignment_group, assigned_to, criticality, criticality_description,
+                        state, opened_at, opened_by, resolution, root_cause_analysis, service,
+                        closed_at, closed_by
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s,
+                        %s, NOW(), %s, %s, %s, %s,
+                        CASE WHEN %s = 'Closed' THEN NOW() ELSE NULL END,
+                        CASE WHEN %s = 'Closed' THEN %s ELSE NULL END
+                    )
+                    RETURNING incident_id, short_description, description, category, subcategory,
+                              assignment_group, assigned_to, criticality, criticality_description,
+                              state, opened_at, closed_at, opened_by, closed_by, resolution,
+                              root_cause_analysis, service;
+                    """,
+                    (
+                        inc_id,
+                        payload["short_description"].strip(),
+                        (payload.get("description") or "").strip() or None,
+                        (payload.get("category") or "Software").strip(),
+                        (payload.get("subcategory") or "Application").strip(),
+                        (payload.get("assignment_group") or "SRE Operations").strip(),
+                        (payload.get("assigned_to") or actor).strip(),
+                        crit,
+                        crit_desc,
+                        state,
+                        actor,
+                        (payload.get("resolution") or "").strip() or None,
+                        (payload.get("root_cause_analysis") or "").strip() or None,
+                        (payload.get("service") or "Platform").strip(),
+                        state,
+                        state,
+                        actor,
+                    ),
+                )
+                created = _serialize_row(dict(cur.fetchone()))
+
+                initial_note = (payload.get("worknote") or "").strip()
+                if initial_note:
+                    cur.execute(
+                        """
+                        INSERT INTO incident.incident_worknotes
+                            (incident_id, note_type, state_at_entry, reason, worknote, author)
+                        VALUES (%s, 'WORKNOTE', %s, %s, %s, %s);
+                        """,
+                        (inc_id, state, "Initial ticket creation", initial_note, actor),
+                    )
+
+                try:
+                    self._sync_kb_embedding(cur, created)
+                except Exception as emb_err:
+                    logger.warning(f"Embedding sync skipped for {inc_id}: {emb_err}")
+            conn.commit()
+        return created
+
+    def delete_incident(self, incident_id: str) -> bool:
+        """Delete an incident ticket and remove its corresponding KB vector chunk."""
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM incident.kb_chunks WHERE source_type = 'INCIDENT' AND LOWER(source_id) = LOWER(%s);",
+                    (incident_id,),
+                )
+                cur.execute(
+                    "DELETE FROM incident.incidents WHERE LOWER(incident_id) = LOWER(%s);",
+                    (incident_id,),
+                )
+                deleted = cur.rowcount > 0
+            conn.commit()
+        return deleted
+
+    def add_worknote(
+        self,
+        incident_id: str,
+        worknote: str,
+        author: str = "SRE Engineer",
+        note_type: str = "WORKNOTE",
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Append a worknote/workaround entry common across all incident states."""
+        clean_note = (worknote or "").strip()
+        if not clean_note:
+            raise ValueError("Worknote text cannot be empty.")
+        valid_type = note_type.upper() if note_type.upper() in {"WORKNOTE", "STATE_CHANGE", "WORKAROUND", "RESOLUTION"} else "WORKNOTE"
+
+        with get_connection() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT incident_id, state FROM incident.incidents WHERE LOWER(incident_id) = LOWER(%s);",
+                    (incident_id,),
+                )
+                inc = cur.fetchone()
+                if not inc:
+                    raise ValueError(f"Incident '{incident_id}' not found.")
+
+                cur.execute(
+                    """
+                    INSERT INTO incident.incident_worknotes
+                        (incident_id, note_type, state_at_entry, reason, worknote, author)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    RETURNING note_id, incident_id, note_type, state_at_entry, reason, worknote, author, created_at;
+                    """,
+                    (inc["incident_id"], valid_type, inc["state"], reason, clean_note, author),
+                )
+                entry = _serialize_row(dict(cur.fetchone()))
+            conn.commit()
+        return entry
+
+    def get_worknotes(self, incident_id: str) -> List[Dict[str, Any]]:
+        """Retrieve all worknotes and state-change notes for an incident newest-first."""
+        with get_connection() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT note_id, incident_id, note_type, state_at_entry, reason, worknote, author, created_at
+                    FROM incident.incident_worknotes
+                    WHERE LOWER(incident_id) = LOWER(%s)
+                    ORDER BY created_at DESC, note_id DESC;
+                    """,
+                    (incident_id,),
+                )
+                return [_serialize_row(dict(r)) for r in cur.fetchall()]
+
 
 class AuditInterface:
     """Manages two-phase ticket updates (dry-run proposal, transactional commit, and rollback)."""
@@ -668,6 +882,7 @@ class AuditInterface:
         updates: Dict[str, Any],
         actor: str,
         reason: str = "",
+        worknote: str = "",
     ) -> Dict[str, Any]:
         """Compute a non-destructive Before/After diff for review prior to committing."""
         clean_updates = self._normalize_updates(updates)
@@ -689,25 +904,33 @@ class AuditInterface:
                 before_fields[k] = current.get(k)
                 after_fields[k] = new_val
 
+        clean_note = (worknote or "").strip()
+        if clean_note:
+            before_fields["worknote"] = "—"
+            after_fields["worknote"] = clean_note
+
         if not after_fields:
             raise ValueError(f"Incident {current['incident_id']} already has those exact values.")
 
         return {
             "incident_id": current["incident_id"],
             "short_description": current["short_description"],
+            "current_state": current["state"],
             "actor": actor,
-            "reason": reason or "Voice/Copilot requested update",
+            "reason": (reason or "").strip() or "Voice/Copilot requested update",
+            "worknote": clean_note,
             "before": before_fields,
             "after": after_fields,
             "updates": clean_updates,
         }
 
     def commit_proposal(self, proposal: Dict[str, Any], actor: Optional[str] = None) -> Dict[str, Any]:
-        """Atomically apply an approved proposal and log before/after JSONB to incident.incident_audit."""
+        """Atomically apply an approved proposal, log audit JSONB, and append a worknote entry."""
         incident_id = proposal["incident_id"]
         updates = dict(proposal["updates"])
         effective_actor = actor or proposal.get("actor") or "Voice Copilot"
         reason = proposal.get("reason") or "Approved update"
+        worknote = (proposal.get("worknote") or "").strip()
 
         with get_connection() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -761,6 +984,37 @@ class AuditInterface:
                     ),
                 )
                 audit_row = _serialize_row(dict(cur.fetchone()))
+
+                # Persist a worknote/workaround/state-change entry whenever state changed or note/resolution provided
+                state_changed = "state" in updates and updates["state"] != before_snapshot.get("state")
+                note_body = worknote or updates.get("resolution") or (
+                    f"State changed from {before_snapshot.get('state')} to {after_snapshot.get('state')}"
+                    if state_changed
+                    else ""
+                )
+                if note_body:
+                    note_type = (
+                        "RESOLUTION"
+                        if after_snapshot.get("state") == "Closed"
+                        else "STATE_CHANGE"
+                        if state_changed
+                        else "WORKAROUND"
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO incident.incident_worknotes
+                            (incident_id, note_type, state_at_entry, reason, worknote, author)
+                        VALUES (%s, %s, %s, %s, %s, %s);
+                        """,
+                        (
+                            incident_id,
+                            note_type,
+                            after_snapshot.get("state"),
+                            reason,
+                            note_body,
+                            effective_actor,
+                        ),
+                    )
             conn.commit()
 
         logger.info(f"Committed audit_id={audit_row['audit_id']} for {incident_id} by {effective_actor}")
