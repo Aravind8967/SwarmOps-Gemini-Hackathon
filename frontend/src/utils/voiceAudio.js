@@ -1,8 +1,8 @@
 /**
  * Full-duplex Web Audio engine for Gemini Live:
  * - Captures microphone at 16kHz PCM16 Mono via AudioWorklet
- * - Plays Gemini 24kHz PCM16 responses via scheduled AudioBufferSourceNodes
- * - Supports <20ms instant barge-in buffer flush via clearAudio()
+ * - Plays Gemini 24kHz PCM16 responses synchronously via scheduled AudioBufferSourceNodes
+ * - Supports <20ms instant barge-in buffer flush via clearAudio() with epoch guard
  */
 export class VoiceAudioEngine {
   constructor() {
@@ -15,21 +15,27 @@ export class VoiceAudioEngine {
     this.playbackContext = null;
     this.nextPlayTime = 0;
     this.activeSources = new Set();
+    this.playbackEpoch = 0;
   }
 
-  async ensurePlaybackContext() {
+  /**
+   * Synchronously create (if needed) and trigger resume() on the 24kHz playback AudioContext.
+   * Call directly inside a user click or keydown handler so browser autoplay never blocks Turn 2+.
+   */
+  unlockPlayback() {
     if (!this.playbackContext || this.playbackContext.state === 'closed') {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       this.playbackContext = new AudioCtx({ sampleRate: 24000 });
+      this.nextPlayTime = 0;
     }
     if (this.playbackContext.state === 'suspended') {
-      await this.playbackContext.resume();
+      this.playbackContext.resume().catch(() => {});
     }
     return this.playbackContext;
   }
 
   async startMic(onPcmChunk, onMicLevel) {
-    await this.ensurePlaybackContext();
+    this.unlockPlayback();
 
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     this.micContext = new AudioCtx({ sampleRate: 16000 });
@@ -61,7 +67,7 @@ export class VoiceAudioEngine {
       }
     };
 
-    // Route through a silent gain node so AudioWorklet keeps ticking in all browsers
+    // Keep AudioWorklet ticking silently without routing mic audio to speakers
     const zeroGain = this.micContext.createGain();
     zeroGain.gain.value = 0;
     this.micSource.connect(this.workletNode);
@@ -73,11 +79,16 @@ export class VoiceAudioEngine {
     this.muted = muted;
   }
 
-  async playPcm24k(arrayBuffer) {
+  playPcm24k(arrayBuffer) {
     if (!arrayBuffer || arrayBuffer.byteLength < 2) return;
-    const ctx = await this.ensurePlaybackContext();
+    const ctx = this.unlockPlayback();
+    const epoch = this.playbackEpoch;
 
-    const int16 = new Int16Array(arrayBuffer);
+    // Guard against odd-byte slices and non-zero byteOffset
+    const evenBytes = arrayBuffer.byteLength - (arrayBuffer.byteLength % 2);
+    if (evenBytes < 2) return;
+
+    const int16 = new Int16Array(arrayBuffer, 0, evenBytes / 2);
     const float32 = new Float32Array(int16.length);
     for (let i = 0; i < int16.length; i++) {
       float32[i] = int16[i] / 32768.0;
@@ -86,12 +97,15 @@ export class VoiceAudioEngine {
     const audioBuffer = ctx.createBuffer(1, float32.length, 24000);
     audioBuffer.copyToChannel(float32, 0);
 
+    // Abort if clearAudio() fired while decoding
+    if (epoch !== this.playbackEpoch) return;
+
     const source = ctx.createBufferSource();
     source.buffer = audioBuffer;
     source.connect(ctx.destination);
 
     const now = ctx.currentTime;
-    if (this.nextPlayTime < now + 0.01) {
+    if (!Number.isFinite(this.nextPlayTime) || this.nextPlayTime < now + 0.005) {
       this.nextPlayTime = now + 0.015;
     }
 
@@ -105,6 +119,7 @@ export class VoiceAudioEngine {
   }
 
   clearAudio() {
+    this.playbackEpoch += 1;
     for (const src of this.activeSources) {
       try {
         src.stop();

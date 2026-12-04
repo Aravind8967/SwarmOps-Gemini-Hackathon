@@ -119,14 +119,25 @@ async def log_transactions(request: Request, call_next):
 class ChatRequest(BaseModel):
     user_id: int = Field(default=1)
     question: str = Field(..., min_length=1)
+    conversation_id: Optional[int] = None
 
 
 class ChatResponse(BaseModel):
     user_id: int
+    conversation_id: Optional[int] = None
     question: str
     answer: str
     route: str
     timestamp: str
+
+
+class ConversationCreateRequest(BaseModel):
+    user_id: int
+    title: str = Field(default="New Incident Session", min_length=1, max_length=120)
+
+
+class ConversationRenameRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
 
 
 class UserCreateRequest(BaseModel):
@@ -170,10 +181,20 @@ def health_check():
 
 @app.post("/api/chat", response_model=ChatResponse, tags=["Chat"])
 def chat_endpoint(request: ChatRequest):
+    """Run unified text chat turn and persist into the active conversation_id."""
     try:
-        answer, route = manager.chat(user_id=request.user_id, question=request.question)
+        conv_id = request.conversation_id
+        if conv_id is None:
+            conv = conversation_interface.get_or_create_default_conversation(request.user_id)
+            conv_id = int(conv["conversation_id"])
+        answer, route = manager.chat(
+            user_id=request.user_id,
+            question=request.question,
+            conversation_id=conv_id,
+        )
         return ChatResponse(
             user_id=request.user_id,
+            conversation_id=conv_id,
             question=request.question,
             answer=answer,
             route=route,
@@ -187,22 +208,98 @@ def chat_endpoint(request: ChatRequest):
         )
 
 
-@app.get("/api/history/{user_id}", tags=["Conversation History"])
-def get_chat_history(user_id: int, limit: int = 20):
+@app.get("/api/conversations/{user_id}", tags=["Conversations"])
+def list_user_conversations(user_id: int):
+    """List all saved conversations for a user, auto-creating one if none exist."""
     try:
-        messages = conversation_interface.get_last_messages(user_id=user_id, limit=limit)
+        convs = conversation_interface.list_conversations(user_id)
+        if not convs:
+            convs = [conversation_interface.get_or_create_default_conversation(user_id)]
+        return {"user_id": user_id, "conversations": convs}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to list conversations: {str(e)}")
+
+
+@app.post("/api/conversations", tags=["Conversations"])
+def create_user_conversation(request: ConversationCreateRequest):
+    """Create a new conversation session for a user."""
+    try:
+        conv = conversation_interface.create_conversation(user_id=request.user_id, title=request.title)
+        return {"status": "success", "conversation": conv}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to create conversation: {str(e)}")
+
+
+@app.patch("/api/conversations/{conversation_id}", tags=["Conversations"])
+def rename_user_conversation(conversation_id: int, request: ConversationRenameRequest):
+    """Rename an existing conversation session."""
+    try:
+        updated = conversation_interface.rename_conversation(conversation_id=conversation_id, title=request.title)
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"Conversation {conversation_id} not found")
+        return {"status": "success", "conversation": updated}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to rename conversation: {str(e)}")
+
+
+@app.delete("/api/conversations/{conversation_id}", tags=["Conversations"])
+def delete_user_conversation(conversation_id: int):
+    """Delete a conversation session and its stored messages."""
+    try:
+        deleted = conversation_interface.delete_conversation(conversation_id=conversation_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Conversation {conversation_id} not found")
+        return {"status": "deleted", "conversation_id": conversation_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to delete conversation: {str(e)}")
+
+
+@app.get("/api/conversations/{conversation_id}/messages", tags=["Conversations"])
+def get_conversation_messages(conversation_id: int, limit: int = 100):
+    """Retrieve unified text + voice message history for a specific conversation."""
+    try:
+        messages = conversation_interface.get_last_messages(
+            user_id=0, limit=limit, conversation_id=conversation_id
+        )
+        return {"conversation_id": conversation_id, "count": len(messages), "messages": messages}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to fetch conversation messages: {str(e)}")
+
+
+@app.get("/api/history/{user_id}", tags=["Conversation History"])
+def get_chat_history(user_id: int, limit: int = 50, conversation_id: Optional[int] = None):
+    try:
+        messages = conversation_interface.get_last_messages(
+            user_id=user_id, limit=limit, conversation_id=conversation_id
+        )
         return {"user_id": user_id, "count": len(messages), "messages": messages}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch conversation history: {str(e)}")
 
 
 @app.delete("/api/history/{user_id}", tags=["Conversation History"])
-def clear_chat_history(user_id: int):
+def clear_chat_history(user_id: int, conversation_id: Optional[int] = None):
     try:
-        conversation_interface.clear_history(user_id=user_id)
-        return {"status": "success", "message": f"Cleared all conversation history for user_id={user_id}"}
+        conversation_interface.clear_history(user_id=user_id, conversation_id=conversation_id)
+        return {"status": "success", "message": "Cleared conversation history"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to clear conversation history: {str(e)}")
+
+
+@app.post("/api/auth/demo", tags=["Auth"])
+def demo_login():
+    """One-click login for hackathon reviewers using the seeded Demo Reviewer account."""
+    try:
+        user = user_interface.get_or_create_demo_user()
+        return {"status": "success", "message": "Demo Reviewer login successful", "user": user}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Demo login failed: {str(e)}")
 
 
 @app.post("/api/auth/login", tags=["Auth"])

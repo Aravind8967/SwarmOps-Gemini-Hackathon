@@ -75,6 +75,22 @@ def ensure_schema() -> None:
     CREATE SCHEMA IF NOT EXISTS conversation;
     CREATE SCHEMA IF NOT EXISTS incident;
 
+    CREATE TABLE IF NOT EXISTS conversation.conversations (
+        conversation_id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES identity.users(user_id) ON DELETE CASCADE,
+        title VARCHAR(120) NOT NULL DEFAULT 'New Incident Session',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_conversations_user_updated
+        ON conversation.conversations(user_id, updated_at DESC);
+
+    ALTER TABLE conversation.messages ADD COLUMN IF NOT EXISTS conversation_id BIGINT;
+    ALTER TABLE conversation.messages ADD COLUMN IF NOT EXISTS source VARCHAR(20) NOT NULL DEFAULT 'text';
+    ALTER TABLE conversation.messages ADD COLUMN IF NOT EXISTS route VARCHAR(30);
+    CREATE INDEX IF NOT EXISTS idx_messages_conv_created
+        ON conversation.messages(conversation_id, created_at, message_id);
+
     CREATE TABLE IF NOT EXISTS incident.kb_chunks (
         chunk_id BIGSERIAL PRIMARY KEY,
         source_type VARCHAR(30) NOT NULL,
@@ -109,8 +125,46 @@ def ensure_schema() -> None:
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(ddl)
+            # Ensure a dedicated Demo Reviewer account exists for one-click hackathon demo login
+            cur.execute(
+                "SELECT user_id FROM identity.users WHERE LOWER(user_name) = 'demo reviewer';"
+            )
+            if not cur.fetchone():
+                cur.execute(
+                    "INSERT INTO identity.users (user_name, user_role, password) VALUES (%s, %s, %s);",
+                    ("Demo Reviewer", "SRE Reviewer", "demo123"),
+                )
+            # Backfill legacy messages without conversation_id into a default session per user
+            cur.execute(
+                "SELECT DISTINCT user_id FROM conversation.messages WHERE conversation_id IS NULL;"
+            )
+            for (uid,) in cur.fetchall():
+                cur.execute(
+                    """
+                    SELECT conversation_id FROM conversation.conversations
+                    WHERE user_id = %s ORDER BY created_at ASC LIMIT 1;
+                    """,
+                    (uid,),
+                )
+                row = cur.fetchone()
+                if row:
+                    conv_id = row[0]
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO conversation.conversations (user_id, title)
+                        VALUES (%s, 'Default Incident Session')
+                        RETURNING conversation_id;
+                        """,
+                        (uid,),
+                    )
+                    conv_id = cur.fetchone()[0]
+                cur.execute(
+                    "UPDATE conversation.messages SET conversation_id = %s WHERE user_id = %s AND conversation_id IS NULL;",
+                    (conv_id, uid),
+                )
         conn.commit()
-    logger.info("Verified PostgreSQL + pgvector schema (kb_chunks, incident_audit ready)")
+    logger.info("Verified PostgreSQL + pgvector schema (conversations, kb_chunks, incident_audit ready)")
 
 
 def _serialize_row(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -237,50 +291,197 @@ class VectorInterface:
 
 
 class ConversationInterface:
-    """Persists and retrieves per-user chat messages in conversation.messages."""
+    """Manages multi-session conversations and unified text+voice message history in PostgreSQL."""
 
-    def save_message(self, user_id: int, role: str, content: str) -> None:
-        """Save a user or assistant turn, creating a fallback user record if absent."""
+    def _ensure_user(self, cursor, user_id: int) -> None:
+        cursor.execute("SELECT user_id FROM identity.users WHERE user_id = %s;", (user_id,))
+        if not cursor.fetchone():
+            cursor.execute(
+                "INSERT INTO identity.users (user_id, user_name, user_role) VALUES (%s, %s, %s);",
+                (user_id, f"User_{user_id}", "User"),
+            )
+
+    def list_conversations(self, user_id: int) -> List[Dict[str, Any]]:
+        """List all conversations for a user ordered by most recently updated."""
         with get_connection() as conn:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT user_id FROM identity.users WHERE user_id = %s;", (user_id,))
-                if not cursor.fetchone():
-                    cursor.execute(
-                        "INSERT INTO identity.users (user_id, user_name, user_role) VALUES (%s, %s, %s);",
-                        (user_id, f"User_{user_id}", "User"),
-                    )
-                cursor.execute(
-                    "INSERT INTO conversation.messages (user_id, role, content) VALUES (%s, %s, %s);",
-                    (user_id, role, content),
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        c.conversation_id,
+                        c.user_id,
+                        c.title,
+                        c.created_at,
+                        c.updated_at,
+                        COUNT(m.message_id) AS message_count
+                    FROM conversation.conversations c
+                    LEFT JOIN conversation.messages m ON m.conversation_id = c.conversation_id
+                    WHERE c.user_id = %s
+                    GROUP BY c.conversation_id
+                    ORDER BY c.updated_at DESC, c.conversation_id DESC;
+                    """,
+                    (user_id,),
                 )
-            conn.commit()
+                return [_serialize_row(dict(r)) for r in cur.fetchall()]
 
-    def get_last_messages(self, user_id: int, limit: int = 5) -> List[Dict[str, Any]]:
-        """Fetch the most recent N messages in chronological order."""
+    def create_conversation(self, user_id: int, title: str = "New Incident Session") -> Dict[str, Any]:
+        """Create a new named conversation session for a user."""
+        clean_title = (title or "New Incident Session").strip()[:120]
+        with get_connection() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                self._ensure_user(cur, user_id)
+                cur.execute(
+                    """
+                    INSERT INTO conversation.conversations (user_id, title)
+                    VALUES (%s, %s)
+                    RETURNING conversation_id, user_id, title, created_at, updated_at;
+                    """,
+                    (user_id, clean_title),
+                )
+                row = _serialize_row(dict(cur.fetchone()))
+            conn.commit()
+        row["message_count"] = 0
+        return row
+
+    def get_or_create_default_conversation(self, user_id: int) -> Dict[str, Any]:
+        """Return the user's latest conversation or create an initial session if none exists."""
+        existing = self.list_conversations(user_id)
+        if existing:
+            return existing[0]
+        return self.create_conversation(user_id, "Incident Ops Session #1")
+
+    def rename_conversation(self, conversation_id: int, title: str) -> Optional[Dict[str, Any]]:
+        """Update the title of an existing conversation."""
+        clean_title = (title or "").strip()[:120]
+        if not clean_title:
+            raise ValueError("Conversation title cannot be empty.")
+        with get_connection() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    UPDATE conversation.conversations
+                    SET title = %s, updated_at = NOW()
+                    WHERE conversation_id = %s
+                    RETURNING conversation_id, user_id, title, created_at, updated_at;
+                    """,
+                    (clean_title, conversation_id),
+                )
+                row = cur.fetchone()
+            conn.commit()
+        return _serialize_row(dict(row)) if row else None
+
+    def delete_conversation(self, conversation_id: int) -> bool:
+        """Delete a conversation and its messages."""
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM conversation.conversations WHERE conversation_id = %s;",
+                    (conversation_id,),
+                )
+                deleted = cur.rowcount > 0
+            conn.commit()
+        return deleted
+
+    def save_message(
+        self,
+        user_id: int,
+        role: str,
+        content: str,
+        conversation_id: Optional[int] = None,
+        source: str = "text",
+        route: Optional[str] = None,
+    ) -> int:
+        """Persist a text or voice message into the specified (or default) conversation."""
+        if not content or not content.strip():
+            return 0
         with get_connection() as conn:
             with conn.cursor() as cursor:
+                self._ensure_user(cursor, user_id)
+                target_conv_id = conversation_id
+                if target_conv_id is None:
+                    cursor.execute(
+                        """
+                        SELECT conversation_id FROM conversation.conversations
+                        WHERE user_id = %s ORDER BY updated_at DESC, conversation_id DESC LIMIT 1;
+                        """,
+                        (user_id,),
+                    )
+                    row = cursor.fetchone()
+                    if row:
+                        target_conv_id = row[0]
+                    else:
+                        cursor.execute(
+                            """
+                            INSERT INTO conversation.conversations (user_id, title)
+                            VALUES (%s, 'Incident Ops Session #1')
+                            RETURNING conversation_id;
+                            """,
+                            (user_id,),
+                        )
+                        target_conv_id = cursor.fetchone()[0]
+
                 cursor.execute(
                     """
-                    SELECT role, content, created_at
-                    FROM conversation.messages
-                    WHERE user_id = %s
-                    ORDER BY created_at DESC, message_id DESC
-                    LIMIT %s
+                    INSERT INTO conversation.messages (user_id, conversation_id, role, source, route, content)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    RETURNING message_id;
                     """,
-                    (user_id, limit),
+                    (user_id, target_conv_id, role, source, route, content.strip()),
                 )
-                rows = cursor.fetchall()
-                rows.reverse()
-                return [
-                    {"role": row[0], "content": row[1], "created_at": str(row[2])}
-                    for row in rows
-                ]
+                msg_id = cursor.fetchone()[0]
+                cursor.execute(
+                    "UPDATE conversation.conversations SET updated_at = NOW() WHERE conversation_id = %s;",
+                    (target_conv_id,),
+                )
+            conn.commit()
+            return msg_id
 
-    def clear_history(self, user_id: int) -> bool:
-        """Delete all saved conversation history for a user."""
+    def get_last_messages(
+        self,
+        user_id: int,
+        limit: int = 50,
+        conversation_id: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Fetch recent messages in chronological order, scoped by conversation_id if provided."""
+        with get_connection() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+                if conversation_id is not None:
+                    cursor.execute(
+                        """
+                        SELECT message_id, conversation_id, role, source, route, content, created_at
+                        FROM conversation.messages
+                        WHERE conversation_id = %s
+                        ORDER BY created_at DESC, message_id DESC
+                        LIMIT %s
+                        """,
+                        (conversation_id, limit),
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        SELECT message_id, conversation_id, role, source, route, content, created_at
+                        FROM conversation.messages
+                        WHERE user_id = %s
+                        ORDER BY created_at DESC, message_id DESC
+                        LIMIT %s
+                        """,
+                        (user_id, limit),
+                    )
+                rows = [_serialize_row(dict(r)) for r in cursor.fetchall()]
+                rows.reverse()
+                return rows
+
+    def clear_history(self, user_id: int, conversation_id: Optional[int] = None) -> bool:
+        """Delete messages for a specific conversation (or all messages for the user)."""
         with get_connection() as conn:
             with conn.cursor() as cursor:
-                cursor.execute("DELETE FROM conversation.messages WHERE user_id = %s;", (user_id,))
+                if conversation_id is not None:
+                    cursor.execute(
+                        "DELETE FROM conversation.messages WHERE conversation_id = %s;",
+                        (conversation_id,),
+                    )
+                else:
+                    cursor.execute("DELETE FROM conversation.messages WHERE user_id = %s;", (user_id,))
             conn.commit()
             return True
 
@@ -330,6 +531,37 @@ class UserInterface:
                         "created_at": str(user[3]),
                     }
                 return None
+
+    def get_or_create_demo_user(self) -> Dict[str, Any]:
+        """Return the seeded Demo Reviewer account for one-click hackathon reviewer login."""
+        with get_connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT user_id, user_name, user_role, created_at
+                    FROM identity.users
+                    WHERE LOWER(user_name) = 'demo reviewer'
+                    LIMIT 1;
+                    """
+                )
+                user = cursor.fetchone()
+                if not user:
+                    cursor.execute(
+                        """
+                        INSERT INTO identity.users (user_name, user_role, password)
+                        VALUES ('Demo Reviewer', 'SRE Reviewer', 'demo123')
+                        RETURNING user_id, user_name, user_role, created_at;
+                        """
+                    )
+                    user = cursor.fetchone()
+                    conn.commit()
+                return {
+                    "user_id": user[0],
+                    "user_name": user[1],
+                    "user_role": user[2],
+                    "created_at": str(user[3]),
+                    "is_demo": True,
+                }
 
 
 class IncidentInterface:

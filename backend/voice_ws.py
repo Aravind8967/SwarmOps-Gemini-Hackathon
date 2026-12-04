@@ -2,17 +2,19 @@ import asyncio
 import json
 import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from google.genai import types
 
+from database import ConversationInterface
 from gemini_client import VERTEX_LOCATION, VOICE_MODEL, get_genai_client
 from itsm_tools import ITSMToolExecutor, get_voice_tool_declarations
 
 logger = logging.getLogger("incident_backend.voice_ws")
 
 router = APIRouter()
+conversation_interface = ConversationInterface()
 
 VOICE_SYSTEM_INSTRUCTION = """
 You are SwarmOps Voice Commander, a real-time Site Reliability Engineering (SRE) and ITSM incident copilot running on Gemini Live in asia-south1.
@@ -33,12 +35,15 @@ Core Rules:
 
 
 class VoiceTurnState:
-    """Tracks per-turn timing and barge-in counts to compute first-audio latency_ms."""
+    """Tracks per-turn timing, barge-in counts, and streaming transcript buffers."""
 
     def __init__(self) -> None:
         self.last_user_activity_ts: Optional[float] = None
         self.turn_first_audio_emitted: bool = False
         self.barge_in_count: int = 0
+        self.user_buf: List[str] = []
+        self.assistant_buf: List[str] = []
+        self.audio_chunks_in_turn: int = 0
 
     def mark_user_input(self) -> None:
         """Record timestamp of latest incoming audio chunk before the model's first audio reply."""
@@ -63,6 +68,13 @@ class VoiceTurnState:
         """Clear per-turn audio latency state on turn completion or barge-in interruption."""
         self.turn_first_audio_emitted = False
         self.last_user_activity_ts = None
+        self.audio_chunks_in_turn = 0
+
+
+def _merge_transcript(parts: List[str]) -> str:
+    """Join incremental transcription fragments into a clean sentence without double spaces."""
+    joined = "".join(parts).strip()
+    return " ".join(joined.split())
 
 
 @router.websocket("/ws/voice")
@@ -70,12 +82,20 @@ async def voice_websocket(
     websocket: WebSocket,
     user_id: int = 1,
     user_name: str = "SRE Engineer",
+    conversation_id: Optional[int] = None,
 ):
-    """Bridge full-duplex 16kHz/24kHz PCM16 audio and Telemetry HUD JSON between React and Gemini Live."""
+    """Bridge full-duplex 16kHz/24kHz PCM16 audio, DB-backed history, and Telemetry HUD JSON."""
     await websocket.accept()
     ws_send_lock = asyncio.Lock()
+    gemini_send_lock = asyncio.Lock()
     state = VoiceTurnState()
     tool_executor = ITSMToolExecutor(actor=user_name)
+
+    if conversation_id is None:
+        conv = await asyncio.to_thread(conversation_interface.get_or_create_default_conversation, user_id)
+        active_conv_id = int(conv["conversation_id"])
+    else:
+        active_conv_id = int(conversation_id)
 
     async def send_json(payload: Dict[str, Any]) -> None:
         async with ws_send_lock:
@@ -85,6 +105,35 @@ async def voice_websocket(
         async with ws_send_lock:
             await websocket.send_bytes(data)
 
+    async def flush_voice_buffers(save_user: bool = True, save_assistant: bool = True) -> None:
+        """Persist accumulated user/assistant voice transcripts to PostgreSQL."""
+        if save_user and state.user_buf:
+            user_text = _merge_transcript(state.user_buf)
+            state.user_buf.clear()
+            if user_text:
+                await asyncio.to_thread(
+                    conversation_interface.save_message,
+                    user_id,
+                    "user",
+                    user_text,
+                    active_conv_id,
+                    "voice",
+                    "VOICE",
+                )
+        if save_assistant and state.assistant_buf:
+            assistant_text = _merge_transcript(state.assistant_buf)
+            state.assistant_buf.clear()
+            if assistant_text:
+                await asyncio.to_thread(
+                    conversation_interface.save_message,
+                    user_id,
+                    "assistant",
+                    assistant_text,
+                    active_conv_id,
+                    "voice",
+                    "VOICE",
+                )
+
     await send_json(
         {
             "type": "session_status",
@@ -92,6 +141,7 @@ async def voice_websocket(
             "model": VOICE_MODEL,
             "region": VERTEX_LOCATION,
             "user_id": user_id,
+            "conversation_id": active_conv_id,
         }
     )
 
@@ -112,17 +162,40 @@ async def voice_websocket(
         )
 
         async with client.aio.live.connect(model=VOICE_MODEL, config=config) as session:
-            logger.info(f"Gemini Live session established: model={VOICE_MODEL}, region={VERTEX_LOCATION}, user={user_name}")
+            logger.info(
+                f"Gemini Live session established: model={VOICE_MODEL}, region={VERTEX_LOCATION}, "
+                f"user={user_name}, conversation_id={active_conv_id}"
+            )
+
+            # Seed recent text/voice history from this conversation once before streaming starts
+            prior_msgs = await asyncio.to_thread(
+                conversation_interface.get_last_messages, user_id, 6, active_conv_id
+            )
+            if prior_msgs:
+                context_turns = [
+                    types.Content(
+                        role="user" if m["role"] == "user" else "model",
+                        parts=[types.Part(text=m["content"])],
+                    )
+                    for m in prior_msgs
+                    if m.get("content")
+                ]
+                if context_turns:
+                    async with gemini_send_lock:
+                        await session.send_client_content(turns=context_turns, turn_complete=False)
+
             await send_json(
                 {
                     "type": "session_status",
                     "status": "connected",
                     "model": VOICE_MODEL,
                     "region": VERTEX_LOCATION,
+                    "conversation_id": active_conv_id,
                 }
             )
 
             async def browser_to_gemini() -> None:
+                """Forward 16kHz PCM audio and UI JSON commands from React to Gemini Live."""
                 while True:
                     message = await websocket.receive()
                     if message["type"] == "websocket.disconnect":
@@ -132,9 +205,10 @@ async def voice_websocket(
                         pcm_bytes = message["bytes"]
                         if pcm_bytes:
                             state.mark_user_input()
-                            await session.send_realtime_input(
-                                audio=types.Blob(data=pcm_bytes, mime_type="audio/pcm;rate=16000")
-                            )
+                            async with gemini_send_lock:
+                                await session.send_realtime_input(
+                                    audio=types.Blob(data=pcm_bytes, mime_type="audio/pcm;rate=16000")
+                                )
                     elif message.get("text") is not None:
                         try:
                             data = json.loads(message["text"])
@@ -148,46 +222,54 @@ async def voice_websocket(
                                 state.reset_turn()
                                 state.last_user_activity_ts = time.perf_counter()
                                 await send_json(
-                                    {"type": "transcript", "role": "user", "text": text, "finished": True}
+                                    {
+                                        "type": "transcript",
+                                        "role": "user",
+                                        "text": text,
+                                        "finished": True,
+                                        "source": "text",
+                                    }
                                 )
-                                await session.send_client_content(
-                                    turns=types.Content(role="user", parts=[types.Part(text=text)]),
-                                    turn_complete=True,
+                                await asyncio.to_thread(
+                                    conversation_interface.save_message,
+                                    user_id,
+                                    "user",
+                                    text,
+                                    active_conv_id,
+                                    "text",
+                                    "VOICE",
                                 )
+                                # Use realtime_input(text=...) so active audio VAD stays synchronized across turns
+                                async with gemini_send_lock:
+                                    await session.send_realtime_input(text=text)
+
                         elif msg_type == "audio_stream_end":
-                            await session.send_realtime_input(audio_stream_end=True)
+                            async with gemini_send_lock:
+                                await session.send_realtime_input(audio_stream_end=True)
+
                         elif msg_type == "approve_proposal":
                             proposal_id = str(data.get("proposal_id", ""))
                             result, events = await asyncio.to_thread(tool_executor.commit_by_id, proposal_id)
                             for ev in events:
                                 await send_json(ev)
-                            await session.send_client_content(
-                                turns=types.Content(
-                                    role="user",
-                                    parts=[
-                                        types.Part(
-                                            text=f"[UI Action] Engineer clicked Approve for proposal {proposal_id}. Result: {json.dumps(result)}. Briefly confirm this in one short sentence."
-                                        )
-                                    ],
-                                ),
-                                turn_complete=True,
-                            )
+                            async with gemini_send_lock:
+                                await session.send_realtime_input(
+                                    text=(
+                                        f"[UI Action] Engineer clicked Approve for proposal {proposal_id}. "
+                                        f"Result: {json.dumps(result)}. Briefly confirm this in one short sentence."
+                                    )
+                                )
+
                         elif msg_type == "reject_proposal":
                             proposal_id = str(data.get("proposal_id", ""))
-                            result, events = await asyncio.to_thread(tool_executor.reject_by_id, proposal_id)
+                            _, events = await asyncio.to_thread(tool_executor.reject_by_id, proposal_id)
                             for ev in events:
                                 await send_json(ev)
-                            await session.send_client_content(
-                                turns=types.Content(
-                                    role="user",
-                                    parts=[
-                                        types.Part(
-                                            text=f"[UI Action] Engineer rejected proposal {proposal_id}. Acknowledge briefly."
-                                        )
-                                    ],
-                                ),
-                                turn_complete=True,
-                            )
+                            async with gemini_send_lock:
+                                await session.send_realtime_input(
+                                    text=f"[UI Action] Engineer rejected proposal {proposal_id}. Acknowledge briefly."
+                                )
+
                         elif msg_type == "rollback_audit":
                             audit_id = int(data.get("audit_id"))
                             result, events = await asyncio.to_thread(
@@ -195,26 +277,32 @@ async def voice_websocket(
                             )
                             for ev in events:
                                 await send_json(ev)
-                            await session.send_client_content(
-                                turns=types.Content(
-                                    role="user",
-                                    parts=[
-                                        types.Part(
-                                            text=f"[UI Action] Engineer rolled back audit #{audit_id}. Result: {json.dumps(result)}. Confirm briefly."
-                                        )
-                                    ],
-                                ),
-                                turn_complete=True,
-                            )
+                            async with gemini_send_lock:
+                                await session.send_realtime_input(
+                                    text=(
+                                        f"[UI Action] Engineer rolled back audit #{audit_id}. "
+                                        f"Result: {json.dumps(result)}. Confirm briefly."
+                                    )
+                                )
 
             async def gemini_to_browser() -> None:
+                """Stream 24kHz PCM audio, transcripts, barge-ins, and tool results to React."""
                 while True:
+                    live_ws = getattr(session, "_ws", None)
+                    if live_ws is not None and getattr(live_ws, "close_code", None) is not None:
+                        logger.warning(f"Gemini Live upstream WS closed with code={live_ws.close_code}")
+                        break
+
+                    received_any = False
                     async for response in session.receive():
+                        received_any = True
                         server_content = response.server_content
                         if server_content:
                             if server_content.interrupted:
                                 state.barge_in_count += 1
+                                await flush_voice_buffers(save_user=True, save_assistant=True)
                                 state.reset_turn()
+                                logger.info(f"Barge-in triggered (count={state.barge_in_count})")
                                 await send_json({"type": "clear_audio"})
                                 await send_json(
                                     {
@@ -225,40 +313,62 @@ async def voice_websocket(
                                 )
 
                             if server_content.input_transcription and server_content.input_transcription.text:
+                                chunk = server_content.input_transcription.text
+                                finished = bool(server_content.input_transcription.finished)
+                                state.user_buf.append(chunk)
                                 await send_json(
                                     {
                                         "type": "transcript",
                                         "role": "user",
-                                        "text": server_content.input_transcription.text,
-                                        "finished": bool(server_content.input_transcription.finished),
+                                        "text": chunk,
+                                        "finished": finished,
+                                        "source": "voice",
                                     }
                                 )
+                                if finished:
+                                    await flush_voice_buffers(save_user=True, save_assistant=False)
 
                             if server_content.output_transcription and server_content.output_transcription.text:
+                                # Flush any pending user voice turn before assistant output begins
+                                if state.user_buf:
+                                    await flush_voice_buffers(save_user=True, save_assistant=False)
+                                chunk = server_content.output_transcription.text
+                                finished = bool(server_content.output_transcription.finished)
+                                state.assistant_buf.append(chunk)
                                 await send_json(
                                     {
                                         "type": "transcript",
                                         "role": "assistant",
-                                        "text": server_content.output_transcription.text,
-                                        "finished": bool(server_content.output_transcription.finished),
+                                        "text": chunk,
+                                        "finished": finished,
+                                        "source": "voice",
                                     }
                                 )
+                                if finished:
+                                    await flush_voice_buffers(save_user=False, save_assistant=True)
 
                             if server_content.model_turn and server_content.model_turn.parts:
                                 for part in server_content.model_turn.parts:
                                     if part.inline_data and part.inline_data.data:
+                                        state.audio_chunks_in_turn += 1
                                         latency_ms = state.pop_latency_ms()
                                         if latency_ms is not None:
                                             await send_json({"type": "latency_ms", "ms": latency_ms})
                                         await send_bytes(part.inline_data.data)
 
                             if server_content.turn_complete:
+                                logger.info(
+                                    f"Gemini Live turn_complete (audio_chunks={state.audio_chunks_in_turn})"
+                                )
+                                await flush_voice_buffers(save_user=True, save_assistant=True)
                                 state.reset_turn()
                                 await send_json({"type": "turn_complete"})
 
                         tool_call = response.tool_call
                         if tool_call and tool_call.function_calls:
+                            await flush_voice_buffers(save_user=True, save_assistant=False)
                             fn_names = [fc.name for fc in tool_call.function_calls]
+                            logger.info(f"Gemini Live tool_call: {fn_names}")
                             await send_json({"type": "tool_status", "status": "running", "tools": fn_names})
 
                             function_responses = []
@@ -278,7 +388,11 @@ async def voice_websocket(
 
                             state.mark_tool_done()
                             await send_json({"type": "tool_status", "status": "done", "tools": fn_names})
-                            await session.send_tool_response(function_responses=function_responses)
+                            async with gemini_send_lock:
+                                await session.send_tool_response(function_responses=function_responses)
+
+                    if not received_any:
+                        break
 
             task_a = asyncio.create_task(browser_to_gemini())
             task_b = asyncio.create_task(gemini_to_browser())
@@ -296,12 +410,13 @@ async def voice_websocket(
     except WebSocketDisconnect:
         logger.info("Voice WebSocket disconnected by client")
     except Exception as exc:
-        logger.error(f"Voice WebSocket error: {exc}")
+        logger.error(f"Voice WebSocket error: {exc}", exc_info=True)
         try:
             await send_json({"type": "error", "message": str(exc)})
         except Exception:
             pass
     finally:
+        await flush_voice_buffers(save_user=True, save_assistant=True)
         try:
             await websocket.close()
         except Exception:

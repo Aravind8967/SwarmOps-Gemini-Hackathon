@@ -5,6 +5,7 @@ import StatCard from './components/StatCard';
 import IncidentsListModal from './components/IncidentsListModal';
 import IncidentDetailModal from './components/IncidentDetailModal';
 import AIChatInterface from './components/AIChatInterface';
+import GuidedTour from './components/GuidedTour';
 import { AlertCircle, Clock, AlertTriangle, CheckCircle } from 'lucide-react';
 
 export default function App() {
@@ -25,6 +26,7 @@ export default function App() {
   const [selectedStateTitle, setSelectedStateTitle] = useState('');
   const [selectedIncidentId, setSelectedIncidentId] = useState(null);
   const [injectedPrompt, setInjectedPrompt] = useState(null);
+  const [tourOpen, setTourOpen] = useState(false);
 
   useEffect(() => {
     if (user) {
@@ -44,13 +46,17 @@ export default function App() {
     }
   };
 
-  const handleLogin = (userData) => {
+  const handleLogin = (userData, options = {}) => {
     setUser(userData);
     localStorage.setItem('swarmops_user', JSON.stringify(userData));
+    if (options.startTour) {
+      setTimeout(() => setTourOpen(true), 250);
+    }
   };
 
   const handleLogout = () => {
     setUser(null);
+    setTourOpen(false);
     localStorage.removeItem('swarmops_user');
   };
 
@@ -60,7 +66,7 @@ export default function App() {
   };
 
   const handleAskAIFromDetail = (promptText) => {
-    setInjectedPrompt(promptText);
+    setInjectedPrompt({ text: promptText, ts: Date.now() });
   };
 
   if (!user) {
@@ -69,11 +75,14 @@ export default function App() {
 
   return (
     <div className="app-container">
-      <Header user={user} onLogout={handleLogout} />
+      <Header
+        user={user}
+        onLogout={handleLogout}
+        onStartTour={() => setTourOpen(true)}
+      />
 
       <main className="dashboard-content">
-        {/* Top 4 Stat Cards matching user wireframe */}
-        <div className="stats-grid">
+        <div className="stats-grid" data-tour="kpi-cards">
           <StatCard
             title="In - Progress Incidents"
             count={stats.in_progress}
@@ -108,7 +117,7 @@ export default function App() {
           />
         </div>
 
-        {/* AI Interface spanning the main workspace below stat cards */}
+        {/* Unified Voice + Text Chat + Conversations + Telemetry HUD */}
         <AIChatInterface
           user={user}
           promptInject={injectedPrompt}
@@ -117,7 +126,6 @@ export default function App() {
         />
       </main>
 
-      {/* Incidents List Modal when Stat Card is clicked */}
       {selectedState && (
         <IncidentsListModal
           stateKey={selectedState}
@@ -127,7 +135,6 @@ export default function App() {
         />
       )}
 
-      {/* Incident Detail Modal when Incident Anchor Link is clicked */}
       {selectedIncidentId && (
         <IncidentDetailModal
           incidentId={selectedIncidentId}
@@ -135,6 +142,8 @@ export default function App() {
           onAskAI={handleAskAIFromDetail}
         />
       )}
+
+      <GuidedTour open={tourOpen} onClose={() => setTourOpen(false)} />
     </div>
   );
 }
