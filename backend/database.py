@@ -123,10 +123,10 @@ def ensure_schema() -> None:
         rolled_back BOOLEAN NOT NULL DEFAULT FALSE,
         rollback_of_id BIGINT REFERENCES incident.incident_audit(audit_id),
         created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        CONSTRAINT chk_audit_action CHECK (action IN ('CREATE', 'UPDATE', 'ROLLBACK'))
+        CONSTRAINT chk_audit_action CHECK (action IN ('CREATE', 'UPDATE', 'DELETE', 'ROLLBACK'))
     );
     ALTER TABLE incident.incident_audit DROP CONSTRAINT IF EXISTS chk_audit_action;
-    ALTER TABLE incident.incident_audit ADD CONSTRAINT chk_audit_action CHECK (action IN ('CREATE', 'UPDATE', 'ROLLBACK'));
+    ALTER TABLE incident.incident_audit ADD CONSTRAINT chk_audit_action CHECK (action IN ('CREATE', 'UPDATE', 'DELETE', 'ROLLBACK'));
     CREATE INDEX IF NOT EXISTS idx_audit_incident_id ON incident.incident_audit(incident_id);
     CREATE INDEX IF NOT EXISTS idx_audit_created_at ON incident.incident_audit(created_at DESC);
 
@@ -1049,6 +1049,36 @@ class AuditInterface:
         effective_actor = actor or proposal.get("actor") or "Voice Copilot"
         reason = proposal.get("reason") or "Approved update"
 
+        if proposal.get("proposal_type") == "DELETE":
+            incident_id = proposal["incident_id"]
+            inc_iface = IncidentInterface()
+            before_full = inc_iface.get_incident_by_id(incident_id)
+            if not before_full:
+                raise ValueError(f"Incident '{incident_id}' not found.")
+            inc_iface.delete_incident(incident_id)
+            with get_connection() as conn:
+                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO incident.incident_audit
+                            (incident_id, action, actor, reason, before_data, after_data)
+                        VALUES
+                            (%s, 'DELETE', %s, %s, %s::jsonb, '{"deleted": true}'::jsonb)
+                        RETURNING audit_id, incident_id, action, actor, reason,
+                                  before_data, after_data, rolled_back, rollback_of_id, created_at;
+                        """,
+                        (
+                            incident_id,
+                            effective_actor,
+                            reason,
+                            json.dumps(before_full),
+                        ),
+                    )
+                    audit_row = _serialize_row(dict(cur.fetchone()))
+                conn.commit()
+            logger.info(f"Committed DELETE audit_id={audit_row['audit_id']} for {incident_id}")
+            return audit_row
+
         if proposal.get("proposal_type") == "CREATE":
             created = IncidentInterface().create_incident(proposal["payload"], actor=effective_actor)
             with get_connection() as conn:
@@ -1188,13 +1218,41 @@ class AuditInterface:
                 orig = cur.fetchone()
                 if not orig:
                     raise ValueError(f"Audit entry #{audit_id} not found.")
-                if orig["action"] != "UPDATE":
-                    raise ValueError(f"Audit entry #{audit_id} is a {orig['action']}, not an UPDATE.")
+                if orig["action"] not in ("UPDATE", "DELETE"):
+                    raise ValueError(f"Audit entry #{audit_id} is a {orig['action']}, which cannot be rolled back.")
                 if orig["rolled_back"]:
                     raise ValueError(f"Audit entry #{audit_id} has already been rolled back.")
 
                 incident_id = orig["incident_id"]
                 before_data = orig["before_data"]
+
+                if orig["action"] == "DELETE":
+                    restored_snapshot = IncidentInterface().create_incident(before_data, actor=actor)
+                    cur.execute(
+                        "UPDATE incident.incident_audit SET rolled_back = TRUE WHERE audit_id = %s;",
+                        (audit_id,),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO incident.incident_audit
+                            (incident_id, action, actor, reason, before_data, after_data, rollback_of_id)
+                        VALUES
+                            (%s, 'ROLLBACK', %s, %s, '{"deleted": true}'::jsonb, %s::jsonb, %s)
+                        RETURNING audit_id, incident_id, action, actor, reason,
+                                  before_data, after_data, rolled_back, rollback_of_id, created_at;
+                        """,
+                        (
+                            incident_id,
+                            actor,
+                            reason,
+                            json.dumps(restored_snapshot),
+                            audit_id,
+                        ),
+                    )
+                    rollback_row = _serialize_row(dict(cur.fetchone()))
+                    conn.commit()
+                    logger.info(f"Rolled back DELETE audit_id={audit_id} -> restored {incident_id}")
+                    return rollback_row
 
                 cur.execute(
                     f"SELECT {SNAPSHOT_COLUMNS} FROM incident.incidents WHERE incident_id = %s FOR UPDATE;",

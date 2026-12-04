@@ -259,15 +259,17 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
     }
   };
 
-  const appendTranscriptChunk = (role, text, finished, source = 'voice') => {
+  const appendTranscriptChunk = (role, text, finished, source = 'voice', route = null) => {
     if (!text) return;
     setMessages((prev) => {
       const next = [...prev];
       const last = next[next.length - 1];
+      const resolvedRoute = route || (role === 'assistant' ? 'GENERAL' : null);
       if (last && last.role === role && last.source === source && !last.finished) {
         next[next.length - 1] = {
           ...last,
           content: `${last.content}${text}`,
+          route: route || last.route,
           finished: Boolean(finished),
         };
       } else {
@@ -275,7 +277,7 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
           id: `${Date.now()}-${Math.random()}`,
           role,
           source,
-          route: source === 'voice' ? 'VOICE' : 'LIVE',
+          route: resolvedRoute,
           content: text,
           finished: Boolean(finished),
         });
@@ -362,16 +364,29 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
             }
             break;
           case 'transcript':
-            appendTranscriptChunk(msg.role, msg.text, msg.finished, msg.source || 'voice');
+            appendTranscriptChunk(msg.role, msg.text, msg.finished, msg.source || 'voice', msg.route || null);
             break;
           case 'turn_complete':
             setMessages((prev) =>
-              prev.map((m, i) => (i === prev.length - 1 ? { ...m, finished: true } : m))
+              prev.map((m, i) =>
+                i === prev.length - 1
+                  ? { ...m, finished: true, route: m.role === 'assistant' ? (msg.route || m.route) : m.route }
+                  : m
+              )
             );
             loadConversations();
             break;
           case 'tool_status':
             setActiveTools(msg.status === 'running' ? msg.tools || [] : []);
+            if (msg.route) {
+              setMessages((prev) => {
+                const idx = prev.length - 1;
+                if (idx >= 0 && prev[idx].role === 'assistant' && !prev[idx].finished) {
+                  return prev.map((m, i) => (i === idx ? { ...m, route: msg.route } : m));
+                }
+                return prev;
+              });
+            }
             break;
           case 'citations':
             if (Array.isArray(msg.items) && msg.items.length > 0) {
@@ -844,6 +859,8 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
                   <span>
                     {pendingProposal.proposal_type === 'CREATE'
                       ? 'Proposed New Incident'
+                      : pendingProposal.proposal_type === 'DELETE'
+                      ? `Proposed Delete (${pendingProposal.incident_id})`
                       : `Proposed Update (${pendingProposal.incident_id})`}
                   </span>
                 </div>
@@ -945,7 +962,13 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
                     <div className="audit-top">
                       <span
                         className={`audit-action ${
-                          a.action === 'ROLLBACK' ? 'rb' : a.action === 'CREATE' ? 'crt' : 'upd'
+                          a.action === 'ROLLBACK'
+                            ? 'rb'
+                            : a.action === 'CREATE'
+                            ? 'crt'
+                            : a.action === 'DELETE'
+                            ? 'del'
+                            : 'upd'
                         }`}
                       >
                         #{a.audit_id} {a.action}
@@ -957,7 +980,7 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
                         {a.incident_id}
                       </button>
                       <span className="audit-actor">by {a.actor}</span>
-                      {a.action === 'UPDATE' && !a.rolled_back && (
+                      {(a.action === 'UPDATE' || a.action === 'DELETE') && !a.rolled_back && (
                         <button
                           className="btn-rollback"
                           onClick={() => handleRollback(a.audit_id)}

@@ -2088,3 +2088,14 @@ h1, h2, h3, h4, h5, h6 {
   background: rgba(99, 102, 241, 0.22);
   color: #c7d2fe;
 }
+
+.audit-action.del {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+}
+
+.route-badge.ACTION {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}

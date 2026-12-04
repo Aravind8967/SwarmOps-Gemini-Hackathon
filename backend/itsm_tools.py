@@ -161,9 +161,24 @@ def get_voice_tool_declarations() -> List[types.Tool]:
             ),
         ),
         types.FunctionDeclaration(
+            name="propose_delete_incident",
+            description=(
+                "Prepare a safe dry-run proposal to DELETE an incident ticket (e.g., created by mistake). "
+                "Requires incident_id AND reason. Ask the engineer for confirmation before calling commit_incident_update."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "incident_id": types.Schema(type=types.Type.STRING, description="Incident ID to delete"),
+                    "reason": types.Schema(type=types.Type.STRING, description="Reason for deleting the incident"),
+                },
+                required=["incident_id", "reason"],
+            ),
+        ),
+        types.FunctionDeclaration(
             name="commit_incident_update",
             description=(
-                "Commit a previously proposed incident CREATE or UPDATE proposal after the engineer explicitly confirms. "
+                "Commit a previously proposed incident CREATE, UPDATE, or DELETE proposal after the engineer explicitly confirms. "
                 "Writes an immutable audit record to incident.incident_audit."
             ),
             parameters=types.Schema(
@@ -171,7 +186,7 @@ def get_voice_tool_declarations() -> List[types.Tool]:
                 properties={
                     "proposal_id": types.Schema(
                         type=types.Type.STRING,
-                        description="The proposal_id returned by propose_create_incident or propose_incident_update",
+                        description="The proposal_id returned by propose_create_incident, propose_incident_update, or propose_delete_incident",
                     )
                 },
                 required=["proposal_id"],
@@ -444,6 +459,50 @@ class ITSMToolExecutor:
                     "proposal_type": "CREATE",
                     "after": proposal["after"],
                     "instruction": "Briefly summarize the new incident details and ask the engineer to confirm creation.",
+                }, hud_events
+
+            if name == "propose_delete_incident":
+                inc_id = str(args.get("incident_id", "")).strip()
+                reason = str(args.get("reason") or "").strip()
+                current = incident_interface.get_incident_by_id(inc_id)
+                if not current:
+                    return {"status": "not_found", "error": f"Incident {inc_id} not found"}, hud_events
+                if not reason:
+                    return {
+                        "status": "missing_required_fields",
+                        "incident_id": current["incident_id"],
+                        "missing_fields": ["reason for deleting this incident"],
+                        "instruction": "Ask the engineer for the reason before proposing deletion.",
+                    }, hud_events
+
+                proposal_id = f"prop_{uuid.uuid4().hex[:8]}"
+                proposal = {
+                    "proposal_id": proposal_id,
+                    "proposal_type": "DELETE",
+                    "incident_id": current["incident_id"],
+                    "short_description": current["short_description"],
+                    "actor": self.actor,
+                    "reason": reason,
+                    "before": {
+                        "state": current["state"],
+                        "short_description": current["short_description"],
+                        "category": current.get("category"),
+                        "service": current.get("service"),
+                    },
+                    "after": {
+                        "status": "DELETE FROM DATABASE (Audit Rollback Available)",
+                    },
+                    "status": "PENDING",
+                }
+                PROPOSAL_REGISTRY[proposal_id] = proposal
+                hud_events.append({"type": "proposal_diff", "proposal": proposal})
+                return {
+                    "status": "pending_confirmation",
+                    "proposal_id": proposal_id,
+                    "proposal_type": "DELETE",
+                    "incident_id": current["incident_id"],
+                    "short_description": current["short_description"],
+                    "instruction": "Confirm with the engineer whether to permanently delete this incident.",
                 }, hud_events
 
             if name == "commit_incident_update":
