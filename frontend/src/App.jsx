@@ -82,6 +82,7 @@ export default function App() {
         onLogout={handleLogout}
         onStartTour={() => setTourOpen(true)}
         onCreateIncident={() => setFormModalState({ incident: null })}
+        onSelectIncident={(id) => setSelectedIncidentId(id)}
       />
 
       <main className="dashboard-content">

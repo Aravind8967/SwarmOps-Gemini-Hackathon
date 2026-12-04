@@ -95,6 +95,8 @@ def ensure_schema() -> None:
     CREATE INDEX IF NOT EXISTS idx_messages_conv_created
         ON conversation.messages(conversation_id, created_at, message_id);
 
+    ALTER TABLE incident.incidents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP;
+
     CREATE TABLE IF NOT EXISTS incident.kb_chunks (
         chunk_id BIGSERIAL PRIMARY KEY,
         source_type VARCHAR(30) NOT NULL,
@@ -121,8 +123,10 @@ def ensure_schema() -> None:
         rolled_back BOOLEAN NOT NULL DEFAULT FALSE,
         rollback_of_id BIGINT REFERENCES incident.incident_audit(audit_id),
         created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        CONSTRAINT chk_audit_action CHECK (action IN ('UPDATE', 'ROLLBACK'))
+        CONSTRAINT chk_audit_action CHECK (action IN ('CREATE', 'UPDATE', 'ROLLBACK'))
     );
+    ALTER TABLE incident.incident_audit DROP CONSTRAINT IF EXISTS chk_audit_action;
+    ALTER TABLE incident.incident_audit ADD CONSTRAINT chk_audit_action CHECK (action IN ('CREATE', 'UPDATE', 'ROLLBACK'));
     CREATE INDEX IF NOT EXISTS idx_audit_incident_id ON incident.incident_audit(incident_id);
     CREATE INDEX IF NOT EXISTS idx_audit_created_at ON incident.incident_audit(created_at DESC);
 
@@ -635,6 +639,32 @@ class IncidentInterface:
                     )
                 return [_serialize_row(dict(r)) for r in cursor.fetchall()]
 
+    def search_incidents(self, query: str, limit: int = 15) -> List[Dict[str, Any]]:
+        """Search incidents by exact/partial incident_id or short description."""
+        q = (query or "").strip()
+        if not q:
+            return []
+        like_q = f"%{q}%"
+        prefix_q = f"{q}%"
+        with get_connection() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT incident_id, short_description, category, subcategory,
+                           assignment_group, assigned_to, criticality, state, opened_at, updated_at
+                    FROM incident.incidents
+                    WHERE incident_id ILIKE %s OR short_description ILIKE %s
+                    ORDER BY
+                        CASE WHEN LOWER(incident_id) = LOWER(%s) THEN 0
+                             WHEN incident_id ILIKE %s THEN 1
+                             ELSE 2 END,
+                        opened_at DESC
+                    LIMIT %s;
+                    """,
+                    (like_q, like_q, q, prefix_q, limit),
+                )
+                return [_serialize_row(dict(r)) for r in cur.fetchall()]
+
     def get_incident_by_id(self, incident_id: str) -> Optional[Dict[str, Any]]:
         """Fetch full ticket details (excluding vector column) for a single incident ID."""
         with get_connection() as conn:
@@ -643,8 +673,8 @@ class IncidentInterface:
                     """
                     SELECT incident_id, short_description, description, category, subcategory,
                            assignment_group, assigned_to, criticality, criticality_description,
-                           state, opened_at, closed_at, opened_by, closed_by, resolution,
-                           root_cause_analysis, service
+                           state, opened_at, closed_at, created_at, updated_at,
+                           opened_by, closed_by, resolution, root_cause_analysis, service
                     FROM incident.incidents
                     WHERE LOWER(incident_id) = LOWER(%s);
                     """,
@@ -718,8 +748,14 @@ class IncidentInterface:
                 inc_id = (payload.get("incident_id") or "").strip().upper()
                 if not inc_id:
                     cur.execute("SELECT COALESCE(MAX(id), 0) + 1 AS next_num FROM incident.incidents;")
-                    next_num = cur.fetchone()["next_num"]
-                    inc_id = f"INC2026{500 + next_num:04d}"
+                    next_num = int(cur.fetchone()["next_num"])
+                    inc_id = f"INC2026{next_num:04d}"
+                    while True:
+                        cur.execute("SELECT 1 FROM incident.incidents WHERE incident_id = %s;", (inc_id,))
+                        if not cur.fetchone():
+                            break
+                        next_num += 1
+                        inc_id = f"INC2026{next_num:04d}"
 
                 cur.execute(
                     """
@@ -925,11 +961,37 @@ class AuditInterface:
         }
 
     def commit_proposal(self, proposal: Dict[str, Any], actor: Optional[str] = None) -> Dict[str, Any]:
-        """Atomically apply an approved proposal, log audit JSONB, and append a worknote entry."""
-        incident_id = proposal["incident_id"]
-        updates = dict(proposal["updates"])
+        """Atomically apply an approved CREATE or UPDATE proposal, log audit JSONB, and record worknotes."""
         effective_actor = actor or proposal.get("actor") or "Voice Copilot"
         reason = proposal.get("reason") or "Approved update"
+
+        if proposal.get("proposal_type") == "CREATE":
+            created = IncidentInterface().create_incident(proposal["payload"], actor=effective_actor)
+            with get_connection() as conn:
+                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO incident.incident_audit
+                            (incident_id, action, actor, reason, before_data, after_data)
+                        VALUES
+                            (%s, 'CREATE', %s, %s, '{}'::jsonb, %s::jsonb)
+                        RETURNING audit_id, incident_id, action, actor, reason,
+                                  before_data, after_data, rolled_back, rollback_of_id, created_at;
+                        """,
+                        (
+                            created["incident_id"],
+                            effective_actor,
+                            reason,
+                            json.dumps(created),
+                        ),
+                    )
+                    audit_row = _serialize_row(dict(cur.fetchone()))
+                conn.commit()
+            logger.info(f"Committed CREATE audit_id={audit_row['audit_id']} for {created['incident_id']}")
+            return audit_row
+
+        incident_id = proposal["incident_id"]
+        updates = dict(proposal["updates"])
         worknote = (proposal.get("worknote") or "").strip()
 
         with get_connection() as conn:
@@ -944,6 +1006,7 @@ class AuditInterface:
                 before_snapshot = _serialize_row(dict(row))
 
                 set_clauses = [f"{col} = %s" for col in updates]
+                set_clauses.append("updated_at = NOW()")
                 params: List[Any] = list(updates.values())
 
                 if updates.get("state") == "Closed":

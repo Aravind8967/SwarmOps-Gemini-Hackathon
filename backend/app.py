@@ -381,6 +381,16 @@ def get_incidents_by_state(state: Optional[str] = None):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.get("/api/incidents/search", tags=["Incidents"])
+def search_incidents_endpoint(q: str = "", limit: int = 15):
+    """Search incidents by incident number (e.g. INC20260465) or short description."""
+    try:
+        matches = incident_interface.search_incidents(query=q, limit=limit)
+        return {"query": q, "count": len(matches), "incidents": matches}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.get("/api/incidents/{incident_id}", tags=["Incidents"])
 def get_incident_detail(incident_id: str):
     """Fetch incident details along with its worknotes across all states."""

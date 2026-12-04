@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { X, ExternalLink, RefreshCw } from 'lucide-react';
+import { X, ExternalLink, RefreshCw, Search } from 'lucide-react';
 
 export default function IncidentsListModal({ stateKey, title, onClose, onSelectIncident }) {
   const [incidents, setIncidents] = useState([]);
+  const [filterText, setFilterText] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -34,6 +35,17 @@ export default function IncidentsListModal({ stateKey, title, onClose, onSelectI
     }
   };
 
+  const q = filterText.trim().toLowerCase();
+  const filtered = q
+    ? incidents.filter(
+        (inc) =>
+          (inc.incident_id || '').toLowerCase().includes(q) ||
+          (inc.short_description || '').toLowerCase().includes(q) ||
+          (inc.assigned_to || '').toLowerCase().includes(q) ||
+          (inc.category || '').toLowerCase().includes(q)
+      )
+    : incidents;
+
   return (
     <div className="modal-overlay" onClick={onClose}>
       <div className="modal-content" onClick={(e) => e.stopPropagation()}>
@@ -41,12 +53,23 @@ export default function IncidentsListModal({ stateKey, title, onClose, onSelectI
           <div className="modal-title">
             <span>{title}</span>
             <span style={{ fontSize: '0.85rem', color: '#9ca3af', fontWeight: 400 }}>
-              ({incidents.length} total)
+              ({filtered.length} of {incidents.length})
             </span>
           </div>
-          <button className="btn-close" onClick={onClose}>
-            <X size={20} />
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <div className="modal-search-box">
+              <Search size={14} color="#9ca3af" />
+              <input
+                type="text"
+                placeholder="Filter by INC# or summary..."
+                value={filterText}
+                onChange={(e) => setFilterText(e.target.value)}
+              />
+            </div>
+            <button className="btn-close" onClick={onClose}>
+              <X size={20} />
+            </button>
+          </div>
         </div>
 
         <div className="modal-body table-modal-body">
@@ -59,9 +82,9 @@ export default function IncidentsListModal({ stateKey, title, onClose, onSelectI
             <div style={{ padding: '20px' }}>
               <div className="error-banner">{error}</div>
             </div>
-          ) : incidents.length === 0 ? (
+          ) : filtered.length === 0 ? (
             <p style={{ textAlign: 'center', color: '#9ca3af', padding: '40px' }}>
-              No incidents found in state '{stateKey}'.
+              No matching incidents found in state '{stateKey}'.
             </p>
           ) : (
             <table className="incidents-table">
@@ -75,7 +98,7 @@ export default function IncidentsListModal({ stateKey, title, onClose, onSelectI
                 </tr>
               </thead>
               <tbody>
-                {incidents.map((inc) => (
+                {filtered.map((inc) => (
                   <tr key={inc.incident_id}>
                     <td>
                       <a

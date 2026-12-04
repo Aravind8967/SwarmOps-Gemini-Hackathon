@@ -807,7 +807,11 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
               <div className="hud-card-header">
                 <div className="hud-card-title">
                   <AlertTriangle size={15} color="#fbbf24" />
-                  <span>Proposed Update ({pendingProposal.incident_id})</span>
+                  <span>
+                    {pendingProposal.proposal_type === 'CREATE'
+                      ? 'Proposed New Incident'
+                      : `Proposed Update (${pendingProposal.incident_id})`}
+                  </span>
                 </div>
                 <span className="badge-pending">Awaiting Approval</span>
               </div>
@@ -898,7 +902,11 @@ export default function AIChatInterface({ user, promptInject, onStatsRefresh, on
                 {audits.map((a) => (
                   <div key={a.audit_id} className="audit-item">
                     <div className="audit-top">
-                      <span className={`audit-action ${a.action === 'ROLLBACK' ? 'rb' : 'upd'}`}>
+                      <span
+                        className={`audit-action ${
+                          a.action === 'ROLLBACK' ? 'rb' : a.action === 'CREATE' ? 'crt' : 'upd'
+                        }`}
+                      >
                         #{a.audit_id} {a.action}
                       </span>
                       <button

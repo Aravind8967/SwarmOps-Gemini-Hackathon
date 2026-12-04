@@ -28,8 +28,9 @@ Core Rules:
    - Use `get_incident_stats` or `query_incidents_sql` for ticket counts and filters.
    - Use `lookup_incident` for a specific incident ID (e.g. INC20260465).
    - Use `search_knowledge_base` for troubleshooting steps, SOP runbooks, or similar past incidents—always cite exact SOP IDs (e.g. SOP-K8S-01) or Incident IDs.
-3. Mandatory Incident Update & Closure Governance:
-   - Whenever the user asks to update or change ANY incident field (state, criticality, assignee, assignment group, or details), you MUST collect BOTH:
+3. Mandatory Incident Creation, Update & Closure Governance:
+   - To create a NEW incident, call `propose_create_incident` with the problem summary, category/service, criticality, and optional worknote, summarize it briefly, and call `commit_incident_update` after confirmation.
+   - Whenever the user asks to update or change ANY existing incident field (state, criticality, assignee, assignment group, or details), you MUST collect BOTH:
      (a) a `reason` for the change/update, AND
      (b) a `worknote` / workaround note (plus `resolution` when closing to `Closed`).
    - If the engineer missed giving the `reason`, `worknote`, or closure `resolution`, DO NOT guess or fabricate one—politely ask the engineer for those missing details before proposing the update.
@@ -161,6 +162,14 @@ async def voice_websocket(
             tools=get_voice_tool_declarations(),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
+            realtime_input_config=types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                    end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                    prefix_padding_ms=300,
+                    silence_duration_ms=1400,
+                )
+            ),
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Aoede")

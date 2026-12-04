@@ -1963,3 +1963,128 @@ h1, h2, h3, h4, h5, h6 {
   font-size: 0.84rem;
   color: #e5e7eb;
 }
+
+/* Header Incident Search Bar */
+.header-search-wrap {
+  position: relative;
+  flex: 1;
+  max-width: 340px;
+  margin: 0 16px;
+}
+
+.header-search-form {
+  display: flex;
+  align-items: center;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 9px;
+  padding: 5px 10px;
+  gap: 8px;
+}
+
+.header-search-form:focus-within {
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 2px var(--accent-glow);
+}
+
+.header-search-icon {
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+
+.header-search-input {
+  width: 100%;
+  background: transparent;
+  border: none;
+  color: var(--text-main);
+  font-size: 0.82rem;
+  outline: none;
+}
+
+.header-search-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  background: #131b2e;
+  border: 1px solid var(--border-highlight);
+  border-radius: 10px;
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.65);
+  max-height: 320px;
+  overflow-y: auto;
+  z-index: 200;
+  padding: 4px;
+}
+
+.search-empty {
+  padding: 10px 12px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.search-result-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 8px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.search-result-item:hover {
+  background: rgba(99, 102, 241, 0.16);
+}
+
+.search-res-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.search-res-id {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #818cf8;
+}
+
+.search-res-state {
+  font-size: 0.7rem;
+  color: #6ee7b7;
+}
+
+.search-res-desc {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.modal-search-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  padding: 5px 10px;
+}
+
+.modal-search-box input {
+  background: transparent;
+  border: none;
+  color: var(--text-main);
+  font-size: 0.8rem;
+  outline: none;
+  width: 190px;
+}
+
+.audit-action.crt {
+  background: rgba(99, 102, 241, 0.22);
+  color: #c7d2fe;
+}

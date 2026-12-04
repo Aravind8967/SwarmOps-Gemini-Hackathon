@@ -136,17 +136,42 @@ def get_voice_tool_declarations() -> List[types.Tool]:
             ),
         ),
         types.FunctionDeclaration(
+            name="propose_create_incident",
+            description=(
+                "Prepare a safe dry-run proposal to CREATE a new incident ticket. "
+                "Collect at minimum a short_description (and optional description, category, service, criticality 1-4, assignment_group, assigned_to, worknote), "
+                "then confirm with the engineer before calling commit_incident_update."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "short_description": types.Schema(type=types.Type.STRING, description="Short problem summary"),
+                    "description": types.Schema(type=types.Type.STRING, description="Detailed problem description"),
+                    "category": types.Schema(type=types.Type.STRING, description="Cloud, Container, DevOps, or Software"),
+                    "subcategory": types.Schema(type=types.Type.STRING, description="Subcategory"),
+                    "service": types.Schema(type=types.Type.STRING, description="Affected service name"),
+                    "criticality": types.Schema(type=types.Type.INTEGER, description="1=Critical, 2=High, 3=Medium, 4=Very Low"),
+                    "state": types.Schema(type=types.Type.STRING, description="Initial state (default Open)"),
+                    "assignment_group": types.Schema(type=types.Type.STRING, description="Target team"),
+                    "assigned_to": types.Schema(type=types.Type.STRING, description="Assignee name"),
+                    "worknote": types.Schema(type=types.Type.STRING, description="Initial triage note or workaround"),
+                    "reason": types.Schema(type=types.Type.STRING, description="Reason for opening the ticket"),
+                },
+                required=["short_description"],
+            ),
+        ),
+        types.FunctionDeclaration(
             name="commit_incident_update",
             description=(
-                "Commit a previously proposed incident update after the engineer explicitly confirms. "
-                "Writes an immutable before/after JSON audit record to incident.incident_audit."
+                "Commit a previously proposed incident CREATE or UPDATE proposal after the engineer explicitly confirms. "
+                "Writes an immutable audit record to incident.incident_audit."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "proposal_id": types.Schema(
                         type=types.Type.STRING,
-                        description="The proposal_id returned by propose_incident_update",
+                        description="The proposal_id returned by propose_create_incident or propose_incident_update",
                     )
                 },
                 required=["proposal_id"],
@@ -337,6 +362,69 @@ class ITSMToolExecutor:
                     reason=reason,
                 )
                 return {"status": "ok", "worknote": entry}, hud_events
+
+            if name == "propose_create_incident":
+                short_desc = str(args.get("short_description") or "").strip()
+                if not short_desc:
+                    return {
+                        "status": "missing_required_fields",
+                        "missing_fields": ["short_description"],
+                        "instruction": "Ask the engineer for a brief problem summary before creating the incident.",
+                    }, hud_events
+
+                category = str(args.get("category") or "Software").strip()
+                group_defaults = {
+                    "Cloud": "Cloud Operations",
+                    "Container": "Platform Engineering",
+                    "DevOps": "DevOps Engineering",
+                    "Software": "Application Engineering",
+                }
+                assignment_group = str(args.get("assignment_group") or group_defaults.get(category, "SRE Operations")).strip()
+                crit = int(args.get("criticality") or 2)
+                state = str(args.get("state") or "Open").strip()
+                payload = {
+                    "short_description": short_desc,
+                    "description": str(args.get("description") or short_desc).strip(),
+                    "category": category,
+                    "subcategory": str(args.get("subcategory") or "Application").strip(),
+                    "service": str(args.get("service") or "Platform").strip(),
+                    "criticality": max(1, min(4, crit)),
+                    "state": state,
+                    "assignment_group": assignment_group,
+                    "assigned_to": str(args.get("assigned_to") or self.actor).strip(),
+                    "worknote": str(args.get("worknote") or "").strip() or None,
+                }
+                proposal_id = f"prop_{uuid.uuid4().hex[:8]}"
+                proposal = {
+                    "proposal_id": proposal_id,
+                    "proposal_type": "CREATE",
+                    "incident_id": "NEW TICKET",
+                    "short_description": short_desc,
+                    "actor": self.actor,
+                    "reason": str(args.get("reason") or "New incident reported via Voice Copilot").strip(),
+                    "before": {},
+                    "after": {
+                        "short_description": payload["short_description"],
+                        "category": payload["category"],
+                        "service": payload["service"],
+                        "criticality": f"P{payload['criticality']}",
+                        "state": payload["state"],
+                        "assignment_group": payload["assignment_group"],
+                    },
+                    "payload": payload,
+                    "status": "PENDING",
+                }
+                if payload["worknote"]:
+                    proposal["after"]["worknote"] = payload["worknote"]
+                PROPOSAL_REGISTRY[proposal_id] = proposal
+                hud_events.append({"type": "proposal_diff", "proposal": proposal})
+                return {
+                    "status": "pending_confirmation",
+                    "proposal_id": proposal_id,
+                    "proposal_type": "CREATE",
+                    "after": proposal["after"],
+                    "instruction": "Briefly summarize the new incident details and ask the engineer to confirm creation.",
+                }, hud_events
 
             if name == "commit_incident_update":
                 proposal_id = str(args.get("proposal_id", "")).strip()

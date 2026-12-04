@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS incident.incidents (
     document_text TEXT,
     embedding VECTOR(768),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT chk_incident_criticality
         CHECK (criticality IS NULL OR criticality BETWEEN 1 AND 4),
@@ -140,7 +141,7 @@ CREATE TABLE IF NOT EXISTS incident.incident_audit (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT chk_audit_action
-        CHECK (action IN ('UPDATE', 'ROLLBACK'))
+        CHECK (action IN ('CREATE', 'UPDATE', 'ROLLBACK'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_incident_id ON incident.incident_audit(incident_id);
