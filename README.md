@@ -128,10 +128,7 @@ Full step-by-step setup commands, `.gitignore` notes, and workflow YAML live in 
 │   ├── nginx.conf            # /api and /ws WebSocket proxy -> backend:3000
 │   └── Dockerfile
 ├── database/
-│   ├── init.sql              # Schemas, tables, indexes, and pgvector setup
-│   ├── snapshots/            # Portable .dump and .sql snapshots with all 532 incidents
-│   └── Dockerfile
-├── docs/
-│   ├── system_design.png     # High-level system architecture diagram
-│   └── lld_design.png        # Low-level component, audio & DB schema diagram
+   ├── init.sql              # Schemas, tables, indexes, and pgvector setup
+   ├── snapshots/            # Portable .dump and .sql snapshots with all 532 incidents
+   └── Dockerfile
 ```
