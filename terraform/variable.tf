@@ -1,7 +1,7 @@
 variable "project_id" {
   description = "GCP Project ID hosting SwarmOps infrastructure and Vertex AI"
-  type        = string
-  default     = "project-f05a094b-17fb-4b57-b4e"
+  type = string
+  sensitive = true
 }
 
 variable "region" {
