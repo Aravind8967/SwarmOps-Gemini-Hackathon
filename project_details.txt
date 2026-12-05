@@ -1,0 +1,364 @@
+================================================================================
+SWARMOPS VOICE AI — COMPLETE PROJECT DETAILS & TECHNICAL REFERENCE
+Event: "Build with Gemini: Shape What's Next" (Hack2skill x YourStory x Google Cloud)
+================================================================================
+
+URL = https://34-180-62-68.sslip.io/
+
+
+
+1. ARCHITECTURE & VERTEX AI CONFIGURATION
+--------------------------------------------------------------------------------
+  • Region              : asia-south1 (Mumbai) — low-latency regional endpoint
+  • GCP Project ID      : project-f05a094b-17fb-4b57-b4e
+  • Authentication      : Google Cloud Application Default Credentials (ADC)
+                          C:\Users\Aravind\AppData\Roaming\gcloud\application_default_credentials.json
+  • Voice AI Model      : gemini-3.8-live (Full-duplex 16kHz PCM16 in / 24kHz PCM16 out)
+  • Text/SQL Model      : gemini-3.5-flash (thinking_budget=0 for fast routing & SQL)
+  • Embedding Model     : gemini-embedding-001 (output_dimensionality=768)
+  • Voice Language Lock : English, Hinglish, and Tanglish (SpeechConfig language_code=en-IN)
+  • VAD Config          : silence_duration_ms=1400, end_of_speech_sensitivity=LOW,
+                          start_of_speech_sensitivity=HIGH, prefix_padding_ms=300
+
+  Environment File (backend/.env):
+    GOOGLE_GENAI_USE_VERTEXAI=true
+    GOOGLE_CLOUD_PROJECT="gcp_project_name"
+    GOOGLE_CLOUD_LOCATION=asia-south1
+    GEMINI_VOICE_MODEL=gemini-3.8-live
+    GEMINI_CHAT_MODEL=gemini-3.5-flash
+    GEMINI_EMBED_MODEL=gemini-embedding-001
+    EMBED_DIM=768
+    DB_HOST=localhost
+    DB_PORT=5432
+    DB_NAME=incident_db
+    DB_USER=postgres
+    DB_PASS=postgres123
+
+
+2. LOCAL SERVICES, PORTS & STARTUP COMMANDS
+--------------------------------------------------------------------------------
+  Service                     Runtime                 Port   URL
+  --------------------------  ----------------------  -----  ---------------------------
+  PostgreSQL 16 + pgvector    Docker (inc_database)   5432   localhost:5432
+  FastAPI Backend             Local Python (Uvicorn)  3000   http://localhost:3000
+  React + Vite Frontend       Local Node (Vite)       8000   http://localhost:8000
+                                                             (proxies /api & /ws -> :3000)
+
+  Step 1 — Start PostgreSQL + pgvector container ONLY:
+    docker compose up -d database
+    (or standalone: docker run -d --name inc_database -e POSTGRES_DB=incident_db -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=<give_password> -p 5432:5432 -v incident_db_data:/var/lib/postgresql/data pgvector/pgvector:pg16)
+
+  Step 2 — Start FastAPI Backend (Terminal 1):
+    cd d:\Projects\Hackathons\google_gemini_hackathon\backend
+    uvicorn app:app --host 0.0.0.0 --port 3000 --reload
+
+  Step 3 — Start React Frontend (Terminal 2):
+    cd d:\Projects\Hackathons\google_gemini_hackathon\frontend
+    npm.cmd run dev
+
+  Optional — Seed / Re-embed Knowledge Base & Recent Incidents:
+    cd d:\Projects\Hackathons\google_gemini_hackathon\backend
+    python sop_kb.py                  # Seeds 8 SRE SOPs + syncs 768d embeddings
+    python seed_recent_incidents.py   # Seeds INC20260501-INC20260530 (up to 2026-12-06)
+
+
+3. DATABASE CONNECTION DETAILS
+--------------------------------------------------------------------------------
+  Host     : localhost
+  Port     : 5432
+  Database : incident_db
+  User     : postgres
+  Password : <give_password>
+  Volume   : incident_db_data (external Docker volume)
+  Pool     : ThreadedConnectionPool (minconn=1, maxconn=12) in backend/database.py
+
+  Interactive psql Shell:
+    docker exec -it inc_database psql -U postgres -d incident_db
+
+  Database Roles (database/init.sql):
+    CREATE ROLE incident_app    LOGIN PASSWORD 'app_password';
+    CREATE ROLE incident_ai     LOGIN PASSWORD 'ai_password';
+    CREATE ROLE incident_ingest LOGIN PASSWORD 'ingest_password';
+
+
+4. COMPLETE POSTGRESQL SCHEMA (database/init.sql)
+--------------------------------------------------------------------------------
+  Extensions & Schemas:
+    CREATE EXTENSION IF NOT EXISTS vector;
+    CREATE SCHEMA IF NOT EXISTS identity;
+    CREATE SCHEMA IF NOT EXISTS conversation;
+    CREATE SCHEMA IF NOT EXISTS incident;
+
+  [1] identity.users
+    - user_id     BIGSERIAL PRIMARY KEY
+    - user_name   VARCHAR(100) NOT NULL
+    - user_role   VARCHAR(50) NOT NULL
+    - password    VARCHAR(255)
+    - created_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    (Seeded Demo Account: user_name='Demo Reviewer', role='SRE Reviewer')
+
+  [2] conversation.conversations
+    - conversation_id BIGSERIAL PRIMARY KEY
+    - user_id         BIGINT NOT NULL REFERENCES identity.users(user_id) ON DELETE CASCADE
+    - title           VARCHAR(120) NOT NULL DEFAULT 'New Incident Session'
+    - created_at      TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    - updated_at      TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    Index: idx_conversations_user_updated (user_id, updated_at DESC)
+
+  [3] conversation.messages
+    - message_id      BIGSERIAL PRIMARY KEY
+    - user_id         BIGINT NOT NULL REFERENCES identity.users(user_id) ON DELETE CASCADE
+    - conversation_id BIGINT REFERENCES conversation.conversations(conversation_id) ON DELETE CASCADE
+    - role            VARCHAR(20) NOT NULL CHECK (role IN ('user', 'assistant'))
+    - source          VARCHAR(20) NOT NULL DEFAULT 'text'   -- 'text' | 'voice'
+    - route           VARCHAR(30)                           -- 'SQL' | 'VECTOR' | 'ACTION' | 'GENERAL' | 'FOLLOW_UP'
+    - content         TEXT NOT NULL
+    - created_at      TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    Indexes: idx_messages_user_id, idx_messages_user_created, idx_messages_conv_created
+
+  [4] incident.incidents (530 seeded tickets from 2025-01-01 to 2026-12-06)
+    - id                      BIGSERIAL PRIMARY KEY
+    - incident_id             VARCHAR(30) NOT NULL UNIQUE
+    - short_description       TEXT NOT NULL
+    - description             TEXT
+    - category                VARCHAR(100)  -- Cloud | Container | DevOps | Software
+    - subcategory             VARCHAR(100)
+    - assignment_group        VARCHAR(150)
+    - assigned_to             VARCHAR(150)
+    - criticality             SMALLINT CHECK (criticality IS NULL OR criticality BETWEEN 1 AND 4)
+    - criticality_description TEXT          -- 1=Critical, 2=High, 3=Medium, 4=Very Low
+    - state                   VARCHAR(50) NOT NULL CHECK (state IN ('Open', 'In Progress', 'Pending', 'Closed'))
+    - opened_at               TIMESTAMPTZ
+    - closed_at               TIMESTAMPTZ
+    - opened_by               VARCHAR(150)
+    - closed_by               VARCHAR(150)
+    - resolution              TEXT
+    - root_cause_analysis     TEXT
+    - service                 VARCHAR(150)
+    - document_text           TEXT
+    - embedding               VECTOR(768)   -- gemini-embedding-001 (768d)
+    - created_at              TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    - updated_at              TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    Indexes: idx_incidents_category, idx_incidents_subcategory, idx_incidents_service,
+             idx_incidents_state, idx_incidents_criticality, idx_incidents_assignment_group
+
+  [5] incident.kb_chunks (SOP runbooks + historical incidents, 768-dim pgvector)
+    - chunk_id    BIGSERIAL PRIMARY KEY
+    - source_type VARCHAR(30) NOT NULL CHECK (source_type IN ('SOP', 'INCIDENT'))
+    - source_id   VARCHAR(60) NOT NULL    -- e.g. 'SOP-K8S-01' or 'INC20260465'
+    - title       TEXT NOT NULL
+    - chunk_text  TEXT NOT NULL
+    - metadata    JSONB NOT NULL DEFAULT '{}'::jsonb
+    - embedding   VECTOR(768)
+    - created_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    Constraint: uq_kb_source_chunk UNIQUE (source_type, source_id)
+    Indexes: idx_kb_chunks_source_type, idx_kb_chunks_source_id
+
+  [6] incident.incident_audit (Immutable before/after JSONB + rollback tracking)
+    - audit_id       BIGSERIAL PRIMARY KEY
+    - incident_id    VARCHAR(30) NOT NULL
+    - action         VARCHAR(30) NOT NULL CHECK (action IN ('CREATE', 'UPDATE', 'DELETE', 'ROLLBACK'))
+    - actor          VARCHAR(100) NOT NULL
+    - reason         TEXT
+    - before_data    JSONB NOT NULL
+    - after_data     JSONB NOT NULL
+    - rolled_back    BOOLEAN NOT NULL DEFAULT FALSE
+    - rollback_of_id BIGINT REFERENCES incident.incident_audit(audit_id)
+    - created_at     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    Indexes: idx_audit_incident_id, idx_audit_created_at
+
+  [7] incident.incident_worknotes (Common worknotes across all states + state-change reasons)
+    - note_id        BIGSERIAL PRIMARY KEY
+    - incident_id    VARCHAR(30) NOT NULL REFERENCES incident.incidents(incident_id) ON DELETE CASCADE
+    - note_type      VARCHAR(30) NOT NULL DEFAULT 'WORKNOTE' CHECK (note_type IN ('WORKNOTE', 'STATE_CHANGE', 'WORKAROUND', 'RESOLUTION'))
+    - state_at_entry VARCHAR(50)
+    - reason         TEXT
+    - worknote       TEXT NOT NULL
+    - author         VARCHAR(100) NOT NULL
+    - created_at     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    Index: idx_worknotes_incident_created
+
+
+5. REST & WEBSOCKET API ENDPOINTS
+--------------------------------------------------------------------------------
+  WebSocket:
+    WS /ws/voice?user_id=1&user_name=...&conversation_id=...
+      • Binary Upstream   : 16kHz PCM16 Mono audio frames -> session.send_realtime_input()
+      • Binary Downstream : 24kHz PCM16 audio frames -> AudioContext playback queue
+      • JSON Events       : session_status, telemetry ({type:"telemetry", latency_ms}),
+                            clear_audio (<20ms barge-in flush), barge_in, transcript,
+                            tool_status, citations (top-3 SOP+INCIDENT), proposal_diff,
+                            proposal_resolved, audit, stats_refresh, turn_complete
+
+  Auth & Health:
+    GET  /api/health
+    POST /api/auth/login
+    POST /api/auth/signup
+    POST /api/auth/demo              (One-click Demo Reviewer login)
+
+  Unified Chat & Multi-Conversation History:
+    POST   /api/chat                 (Text turn via gemini-3.5-flash + citations + latency_ms)
+    GET    /api/conversations/{user_id}
+    POST   /api/conversations
+    PATCH  /api/conversations/{conversation_id}   (Rename conversation)
+    DELETE /api/conversations/{conversation_id}
+    GET    /api/conversations/{conversation_id}/messages
+    GET    /api/history/{user_id}
+    DELETE /api/history/{user_id}
+
+  Incidents CRUD & Worknotes:
+    GET    /api/incidents/stats
+    GET    /api/incidents?state=...
+    GET    /api/incidents/search?q=...
+    GET    /api/incidents/{incident_id}
+    POST   /api/incidents            (Manual create + 768d embedding + optional worknote)
+    PUT    /api/incidents/{incident_id}  (Enforces mandatory reason + worknote; resolution on Close)
+    DELETE /api/incidents/{incident_id}
+    GET    /api/incidents/{incident_id}/worknotes
+    POST   /api/incidents/{incident_id}/worknotes
+
+  Knowledge Base & Audit Rollback:
+    GET  /api/kb/search?query=...&top_k=3   (Balanced top-3 SOP + INCIDENT, threshold=0.20)
+    GET  /api/audit?limit=25
+    POST /api/audit/{audit_id}/rollback
+    POST /api/proposals/{proposal_id}/approve
+    GET  /api/logs?lines=50
+
+
+6. VOICE AGENT TOOLS & GOVERNANCE RULES (backend/itsm_tools.py)
+--------------------------------------------------------------------------------
+  1. get_incident_stats       : Live Open / In Progress / Pending / Closed counts
+  2. lookup_incident          : Exact ticket details + worknotes + top-3 related citations
+  3. query_incidents_sql      : Read-only SELECT analytics + KB citation fallback on COUNT(*)
+  4. search_knowledge_base    : 768d pgvector search (threshold 0.20, balanced SOP + INCIDENT)
+  5. propose_create_incident  : Dry-run new ticket proposal (requires confirmation)
+  6. propose_incident_update  : Dry-run diff; MANDATORY reason + worknote on every update,
+                                plus resolution/workaround when closing to 'Closed'
+  7. propose_delete_incident  : Dry-run deletion proposal (requires reason + confirmation)
+  8. commit_incident_update   : Commits CREATE / UPDATE / DELETE + writes audit & worknotes
+  9. rollback_incident_update : Restores UPDATE or DELETE audit entry from before_data JSONB
+ 10. add_incident_worknote    : Logs common worknotes/workarounds in any ticket state
+ 11. get_recent_audits        : Lists recent audit trail entries
+
+
+7. FRONTEND CAPABILITIES & KEYBOARD SHORTCUTS
+--------------------------------------------------------------------------------
+  • Alt + M             : Start live voice session or toggle Mic Mute/Unmute anywhere
+  • Demo Reviewer Login : One-click login below sign-in form + auto-starts 6-step Guided Tour
+  • Guided Tour Button  : Replay interactive component walkthrough anytime from header
+  • Header Search Bar   : Instant lookup by Incident ID (e.g. INC20260465) or keyword
+  • Unified Workspace   : Conversations Sidebar (Create/Rename/Delete) + Shared Voice/Text
+                          Timeline + Telemetry HUD (Latency, Barge-In, Citations, Proposal Diff,
+                          Audit & Rollback Trail)
+  • Manual Incident UI  : "+ New Incident" button in header; Edit, Delete, and Common Worknotes
+                          section inside IncidentDetailModal
+
+
+8. INCIDENT SHORT DESCRIPTIONS IN DATABASE (532 Total / 51 Distinct)
+--------------------------------------------------------------------------------
+  Summary from PostgreSQL (`incident.incidents`):
+    - Total Incidents          : 532
+    - Distinct Descriptions    : 51 (20 recurring templates = 501 tickets;
+                                 31 single-occurrence tickets = 31 tickets)
+
+  8A. Recurring / Identical Short Descriptions (20 groups, 501 incidents)
+  ----------------------------------------------------------------------------------------------------------------------------------------------
+  Count | Short Description                     | Categories         | Services
+  ------+---------------------------------------+--------------------+--------------------------------------------------------------------------
+  |  32 | Azure VM high CPU                     | Cloud              | Cloud Infrastructure, Compute Platform, Identity Service, Object Storage
+  |  32 | Git merge conflict blocked release    | DevOps             | CI/CD Platform, Observability Platform, Release Platform, Source Control
+  |  31 | Docker image build failure            | Container          | Application Runtime, Container Platform, Ingress Gateway, Kubernetes Platform
+  |  30 | Ingress routing failure               | Container,Software | Application Runtime, Container Platform, Ingress Gateway, Kubernetes Platform, Platform
+  |  29 | Monitoring alert storm                | DevOps             | CI/CD Platform, Observability Platform, Release Platform, Source Control
+  |  28 | Database connection pool exhausted    | Software           | Authentication Service, Customer API, Payments API, Reporting Service
+  |  28 | Incorrect API response data           | Software           | Authentication Service, Customer API, Payments API, Reporting Service
+  |  27 | Container memory limit exceeded       | Container          | Application Runtime, Container Platform, Ingress Gateway, Kubernetes Platform
+  |  26 | AWS EC2 instance unavailable          | Cloud              | Cloud Infrastructure, Compute Platform, Identity Service, Object Storage
+  |  25 | Authentication service timeout        | Software           | Authentication Service, Customer API, Payments API, Reporting Service
+  |  25 | Kubernetes pod crash loop             | Container          | Application Runtime, Container Platform, Ingress Gateway, Kubernetes Platform
+  |  24 | AWS S3 access failure                 | Cloud              | Cloud Infrastructure, Compute Platform, Identity Service, Object Storage
+  |  23 | Bash deployment script failure        | DevOps             | CI/CD Platform, Observability Platform, Release Platform, Source Control
+  |  23 | GCP service account permission denied | Cloud              | Cloud Infrastructure, Compute Platform, Identity Service, Object Storage
+  |  23 | Kubernetes deployment rollout stuck   | Container          | Application Runtime, Container Platform, Ingress Gateway, Kubernetes Platform
+  |  21 | REST API returning 500 errors         | Software           | Authentication Service, Customer API, Payments API, Reporting Service
+  |  20 | Azure storage latency                 | Cloud              | Cloud Infrastructure, Compute Platform, Identity Service, Object Storage
+  |  19 | CI/CD deployment failure              | DevOps             | CI/CD Platform, Observability Platform, Release Platform, Source Control
+  |  19 | Jenkins pipeline failure              | DevOps             | CI/CD Platform, Observability Platform, Release Platform, Source Control
+  |  16 | Memory leak in application            | Software           | Authentication Service, Customer API, Payments API, Reporting Service
+
+  8B. Specific / Single-Occurrence Short Descriptions (31 incidents, count = 1 each)
+  ------------------------------------------------------------------------------
+    • Application Runtime JVM Metaspace leak after dynamic plugin reload [Container / Application Runtime]
+    • Application Runtime Node.js event loop lag > 900ms on edge-gw [Container / Application Runtime]
+    • Authentication Service 504 Gateway Timeout from Token Signer [Software / Authentication Service]
+    • Authentication Service MFA SMS webhook timeout (Twilio 502) [Software / Authentication Service]
+    • AWS EC2 worker node i-0a91f unreachable in ap-south-1b [Cloud / Compute Platform]
+    • CI/CD ArgoCD canary deployment failing HTTP 5xx budget [DevOps / CI/CD Platform]
+    • CI/CD Pipeline artifact upload checksum mismatch to GCS [DevOps / CI/CD Platform]
+    • CI/CD pipeline failure [Software / CI/CD Pipeline]
+    • Cloud Infrastructure NAT Gateway port allocation errors [Cloud / Cloud Infrastructure]
+    • Compute Platform EBS gp3 volume burst IOPS throttling on db-rep-02 [Cloud / Compute Platform]
+    • Container Platform Docker image pull rate limit (429) in staging [Container / Container Platform]
+    • Customer API GraphQL N+1 query degrading DB CPU to 94% [Software / Customer API]
+    • Customer API Redis read-replica replication lag > 45 seconds [Software / Customer API]
+    • Identity Service OIDC token refresh latency spike in asia-south1 [Cloud / Identity Service]
+    • Identity Service SAML assertion clock skew failure for EU tenant [Cloud / Identity Service]
+    • Ingress Gateway Envoy high tail latency (p99 > 2.4s) [Container / Ingress Gateway]
+    • Ingress Gateway mTLS client cert validation error for partner webhook [Container / Ingress Gateway]
+    • Ingress TLS certificate expiry warning on api.swarmops.in [DevOps / Release Platform]
+    • Kubernetes CoreDNS UDP conntrack table exhaustion [Container / Kubernetes Platform]
+    • Kubernetes GPU inference pod Pending due to node taint mismatch [Container / Kubernetes Platform]
+    • Kubernetes payment-api pod CrashLoopBackOff (Exit 137) [Container / Kubernetes Platform]
+    • Object Storage lifecycle rule failed to archive November cold logs [Cloud / Object Storage]
+    • Object Storage S3 pre-signed URL signature mismatch errors [Cloud / Object Storage]
+    • Observability Grafana Alertmanager Slack webhook 429 throttle [DevOps / Observability Platform]
+    • Observability Prometheus TSDB WAL corruption on metrics-01 [DevOps / Observability Platform]
+    • Payments API idempotency key deadlock on concurrent retries [Software / Payments API]
+    • PostgreSQL primary connection pool saturation on checkout-db [Software / Payments API]
+    • Redis session cluster eviction storm causing login drops [Cloud / Cloud Infrastructure]
+    • Release Platform Helm chart lint failure blocking Sunday release [DevOps / Release Platform]
+    • Reporting Service OOM during nightly PDF batch export [Software / Reporting Service]
+    • Source Control GitLab runner queue backlog > 180 jobs [DevOps / Source Control]
+
+
+9. DOCKER PACKAGING, FULL DATABASE SNAPSHOT & INFRA SHIPPING
+--------------------------------------------------------------------------------
+  Docker Stack Files:
+    • docker-compose.yml         : Orchestrates `database` (5432), `backend` (3000), `frontend` (8000:80)
+    • database/Dockerfile        : pgvector/pgvector:pg16 + init.sql
+    • backend/Dockerfile         : python:3.11-slim + FastAPI/uvicorn (`uvicorn app:app --host 0.0.0.0 --port 3000`)
+    • frontend/Dockerfile        : node:22-alpine build + nginx:alpine serving SPA
+    • frontend/nginx.conf        : Proxies `/api/` and `/ws/` (WebSocket Upgrade) -> `http://backend:3000`
+
+  Full Database Snapshot Files (database/snapshots/):
+    Contains complete schema + all newly inserted rows (532 incidents, 540 768d kb_chunks,
+    46 worknotes, 30 audit logs, 3 conversations, 186 messages, identity users):
+    • database/snapshots/incident_db_snapshot.dump  (PostgreSQL custom binary archive)
+    • database/snapshots/incident_db_snapshot.sql   (Plain SQL script with --clean --if-exists)
+
+  Run Complete Stack Locally with Docker:
+    docker compose build
+    docker compose up -d
+
+  Take a Fresh Snapshot Anytime (without losing existing data):
+    docker exec inc_database sh -c "pg_dump -U postgres -d incident_db --clean --if-exists --no-owner --no-privileges -f /tmp/incident_db_snapshot.sql && pg_dump -U postgres -d incident_db -Fc -f /tmp/incident_db_snapshot.dump"
+    docker cp inc_database:/tmp/incident_db_snapshot.sql ./database/snapshots/incident_db_snapshot.sql
+    docker cp inc_database:/tmp/incident_db_snapshot.dump ./database/snapshots/incident_db_snapshot.dump
+
+  Ship Images + DB Snapshot to Infra / GCP VM:
+    1. Export images locally (or push to Artifact Registry / Docker Hub):
+       docker save -o swarmops_images.tar swarmops-database:latest swarmops-backend:latest swarmops-frontend:latest
+    2. Copy `swarmops_images.tar`, `docker-compose.yml`, and `database/snapshots/incident_db_snapshot.dump` to infra host.
+    3. On infra host:
+       docker load -i swarmops_images.tar
+       docker volume create incident_db_data
+       docker compose up -d database
+    4. Restore the full snapshot into `inc_database`:
+       docker cp ./incident_db_snapshot.dump inc_database:/tmp/incident_db_snapshot.dump
+       docker exec inc_database pg_restore -U postgres -d incident_db --clean --if-exists --no-owner --no-privileges /tmp/incident_db_snapshot.dump
+       # Alternative using plain SQL:
+       # Get-Content -Raw ./database/snapshots/incident_db_snapshot.sql | docker exec -i inc_database psql -U postgres -d incident_db
+    5. Start backend & frontend:
+       docker compose up -d
+       (If running on a GCE VM with an attached service account carrying `roles/aiplatform.user` and no ~/.config/gcloud ADC dir, set `GCLOUD_ADC_DIR` or remove the local ADC bind mount in docker-compose.yml.)
+================================================================================

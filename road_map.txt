@@ -1,0 +1,429 @@
+================================================================================
+SWARMOPS (VOICE-FIRST INCIDENT COPILOT) — BEGINNER-FRIENDLY GCP INFRASTRUCTURE,
+GITHUB ACTIONS CI/CD & COMPLETE DATABASE MIGRATION ROADMAP
+================================================================================
+Target Stack      : Google Cloud Platform (asia-south1 / Mumbai)
+Project ID        : <gcp_project_id>
+Compute           : Compute Engine e2-standard-2 (Ubuntu 24.04 LTS, 40 GB disk)
+AI Models         : Vertex AI -> gemini-3.8-live, gemini-3.5-flash, gemini-embedding-001 (768d)
+Containers        : Docker Compose (database :5432, backend :3000, frontend :80)
+IaC Separation    : `terraform/` = INFRASTRUCTURE ONLY (no app source code)
+CI/CD Delivery    : GitHub Actions Webhook (`git push` -> SCP/SSH -> Docker + DB)
+DB Snapshot Ready : database/snapshots/incident_db_snapshot.dump (532 incidents)
+================================================================================
+
+
+ARCHITECTURE AT A GLANCE
+--------------------------------------------------------------------------------
+  Developer Laptop
+     ├── git push (main) ──────────────────► GitHub Repository (Webhook Trigger)
+     │                                             │
+     │                                             ▼  GitHub Actions Workflow
+     │                                       SCP/SSH to GCE VM (/opt/swarmops)
+     │                                         1. Sync source code + snapshots/
+     │                                         2. docker compose up -d --build
+     │                                         3. pg_restore complete DB snapshot
+     │
+     └── terraform apply (`terraform/`) ───► GCP Project (asia-south1)
+                                               ├── Vertex AI, Compute, IAM APIs
+                                               ├── Service Account: swarmops-vm-sa
+                                               │     (roles/aiplatform.user — keyless!)
+                                               ├── Static External IP: swarmops-static-ip
+                                               ├── Firewall: TCP 80, 443, 22
+                                               └── GCE VM: swarm-ops-vm (e2-standard-2)
+                                                     └── startup.sh installs Docker Engine,
+                                                         Docker Compose v2 & `incident_db_data`
+
+
+================================================================================
+PHASE 1 — GCP PREREQUISITES & LOCAL TOOL AUTHENTICATION (LAPTOP)
+================================================================================
+
+Step 1.1: Verify GCP Billing & Vertex AI Access
+  1. Open Google Cloud Console -> https://console.cloud.google.com
+  2. Select project: `project-f05a094b-17fb-4b57-b4e`.
+  3. Go to **Billing** and ensure an active Billing Account (or Hackathon credits)
+     is linked to this project. Compute Engine VMs and Vertex AI calls fail if
+     billing is disabled.
+  4. Verify Vertex AI model availability in `asia-south1`:
+     Go to **Vertex AI -> Model Garden** and ensure you can access Gemini models\ 
+     under region `asia-south1`.
+
+Step 1.2: Install Required CLI Tools on Your Laptop (if not installed)
+  - Google Cloud CLI (`gcloud`): https://cloud.google.com/sdk/docs/install
+  - Terraform (`>= 1.5.0`): Already installed (`v1.16.4` verified locally)
+  - Git & OpenSSH (`ssh-keygen` comes bundled with Windows 10/11 OpenSSH)
+
+Step 1.3: Authenticate `gcloud` for Terraform (PowerShell)
+  Run these three commands from PowerShell:
+    gcloud auth login
+    gcloud config set project project-f05a094b-17fb-4b57-b4e
+    gcloud auth application-default login
+
+  Why both logins?
+  - `gcloud auth login` authorizes CLI commands.
+  - `gcloud auth application-default login` creates Application Default
+    Credentials (ADC) that Terraform reads to create GCP resources.
+
+
+================================================================================
+PHASE 2 — GENERATE DEPLOYMENT SSH KEY (FOR YOU + GITHUB ACTIONS)
+================================================================================
+
+We will use one dedicated SSH key pair so:
+  - Terraform registers the PUBLIC key on the GCE VM (`swarm-ops-vm`).
+  - You can SSH into the VM from your laptop.
+  - GitHub Actions uses the PRIVATE key (stored in GitHub Secrets) to push
+    code, Dockerfiles, and DB snapshots to `/opt/swarmops`.
+
+Step 2.1: Generate an Ed25519 SSH Key Pair (PowerShell)
+  Run (leave passphrase EMPTY when prompted so GitHub Actions can automate):
+    ssh-keygen -t ed25519 -C "swarmops-deploy" -f "$env:USERPROFILE\.ssh\swarmops_deploy"
+
+  This creates two files:
+    - Public key  (safe to share / put in Terraform):
+        %USERPROFILE%\.ssh\swarmops_deploy.pub
+    - Private key (SECRET! Only for your laptop + GitHub Secret):
+        %USERPROFILE%\.ssh\swarmops_deploy
+
+  Print the public key to copy it:
+    Get-Content "$env:USERPROFILE\.ssh\swarmops_deploy.pub"
+
+
+================================================================================
+PHASE 3 — PROVISION INFRASTRUCTURE ONLY USING TERRAFORM (`terraform/`)
+================================================================================
+
+Everything inside `terraform/` creates ONLY cloud infrastructure:
+  - `terraform/main.tf`                  : APIs, IAM Service Account, Static IP,
+                                           Firewalls (80, 443, 22), GCE VM
+  - `terraform/variable.tf`              : Project, region (`asia-south1`), VM size
+  - `terraform/outputs.tf`               : Prints VM IP, SSH command, HTTPS domain
+  - `terraform/startup.sh`               : Installs Docker Engine + Compose v2,
+                                           creates `/opt/swarmops` & `incident_db_data`
+  - `terraform/terraform.tfvars.example` : Sample config template
+
+Notice: NO application Python/React source code or DB rows exist in `terraform/`.
+
+Step 3.1: Create `terraform/terraform.tfvars`
+  1. Copy `terraform\terraform.tfvars.example` to `terraform\terraform.tfvars`.
+  2. Open `terraform\terraform.tfvars` and paste your public key from Step 2.1:
+       project_id     = "project-f05a094b-17fb-4b57-b4e"
+       region         = "asia-south1"
+       zone           = "asia-south1-a"
+       instance_name  = "swarm-ops-vm"
+       machine_type   = "e2-standard-2"
+       ssh_user       = "ubuntu"
+       ssh_public_key = "ssh-ed25519 AAAA... swarmops-deploy"
+
+Step 3.2: Run Terraform Plan & Apply (PowerShell)
+  cd d:\Projects\Hackathons\google_gemini_hackathon\terraform
+  terraform init
+  terraform plan
+  terraform apply
+
+  Type `yes` when prompted. Provisioning takes ~60-90 seconds.
+
+Step 3.3: Note Your Terraform Outputs
+  After `terraform apply` finishes, view the outputs anytime with:
+    terraform output
+
+  Record these values:
+    - `vm_external_ip`          -> Example: `34.93.xxx.xxx` (Reserved Static IP)
+    - `vm_service_account_email`-> `swarmops-vm-sa@project-f05a094b-17fb-4b57-b4e.iam.gserviceaccount.com`
+    - `sslip_https_domain`      -> `34-93-xxx-xxx.sslip.io`
+    - `ssh_command`             -> `ssh ubuntu@34.93.xxx.xxx`
+
+
+================================================================================
+PHASE 4 — VERIFY VM BOOTSTRAP & KEYLESS VERTEX AI PERMISSIONS
+================================================================================
+
+Wait ~2 minutes after `terraform apply` so `startup.sh` finishes installing
+Docker on Ubuntu 24.04.
+
+Step 4.1: SSH into the VM
+  ssh -i "$env:USERPROFILE\.ssh\swarmops_deploy" ubuntu@<VM_EXTERNAL_IP>
+
+Step 4.2: Confirm Docker & Startup Script Completed
+  Run on the VM:
+    docker --version
+    docker compose version
+    docker volume ls | grep incident_db_data
+    ls -ld /opt/swarmops
+
+  If `docker` says "command not found", `startup.sh` is still running; check logs:
+    sudo tail -f /var/log/cloud-init-output.log
+  Wait until you see: `SwarmOps GCE infrastructure bootstrap completed.`
+
+Step 4.3: Why No Service Account JSON Key Is Needed for Vertex AI
+  Terraform attached `swarmops-vm-sa` (with `roles/aiplatform.user`) directly to
+  `swarm-ops-vm`. Inside `inc_backend`, the Google GenAI SDK (`google-genai`)
+  automatically reads credentials from the GCE Metadata Server at:
+    http://metadata.google.internal
+  You do NOT upload `application_default_credentials.json` to GitHub or the VM.
+
+
+================================================================================
+PHASE 5 — PREPARE GITHUB REPOSITORY & GITHUB ACTIONS WEBHOOK AUTO-DEPLOY
+================================================================================
+
+IMPORTANT `.gitignore` CHECK BEFORE PUSHING TO GITHUB!
+--------------------------------------------------------------------------------
+Inspect `d:\Projects\Hackathons\google_gemini_hackathon\.gitignore`:
+Right now your `.gitignore` contains:
+  .*
+  snapshots
+  *.dockerignore
+  *.txt
+
+Because of `.*`, `snapshots`, and `*.dockerignore`:
+  - `.github/workflows/deploy.yml` (starts with `.`) would be IGNORED!
+  - `database/snapshots/incident_db_snapshot.dump` (`snapshots`) would be IGNORED!
+  - `backend/.dockerignore`, `frontend/.dockerignore` would be IGNORED!
+
+Before committing for GitHub Actions, either update `.gitignore` to allow them:
+  !.github/
+  !.github/**
+  !backend/.dockerignore
+  !frontend/.dockerignore
+  !database/.dockerignore
+  !database/snapshots/
+  !database/snapshots/incident_db_snapshot.dump
+
+AND keep these EXCLUDED from GitHub (sensitive / runtime-generated):
+  backend/.env
+  terraform/terraform.tfvars
+  terraform/.terraform/
+  terraform/terraform.tfstate*
+  node_modules/
+  __pycache__/
+  *.log
+--------------------------------------------------------------------------------
+
+Step 5.1: Create a Private/Public GitHub Repository
+  1. On GitHub, create a new repository (e.g., `swarmops-gemini-copilot`).
+  2. Do NOT push `terraform.tfstate`, `terraform.tfvars`, or private keys.
+
+Step 5.2: Add GitHub Repository Secrets (for the Webhook Runner)
+  In GitHub -> **Repo Settings -> Secrets and variables -> Actions -> New repository secret**, create:
+    1. `GCP_VM_HOST`        = `<VM_EXTERNAL_IP>` (from `terraform output vm_external_ip`)
+    2. `GCP_VM_USER`        = `ubuntu`
+    3. `GCP_SSH_PRIVATE_KEY`= Full contents of `%USERPROFILE%\.ssh\swarmops_deploy`
+                              (including `-----BEGIN OPENSSH PRIVATE KEY-----`
+                              and `-----END OPENSSH PRIVATE KEY-----`)
+
+Step 5.3: Create the GitHub Actions Workflow File
+  Create `.github/workflows/deploy.yml` in your repo with the exact content below.
+  Every `git push` to `main` triggers GitHub's webhook, builds/updates the
+  containers on the VM, and restores the DB snapshot on the very first deploy
+  (or whenever you manually click "Run workflow" with `restore_db = true`):
+
+```yaml
+name: Deploy SwarmOps to GCP VM
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      restore_db:
+        description: "Restore database/snapshots/incident_db_snapshot.dump (OVERWRITES live DB!)"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync source code & DB snapshot to GCE VM (/opt/swarmops)
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.GCP_VM_HOST }}
+          username: ${{ secrets.GCP_VM_USER }}
+          key: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
+          source: "backend,frontend,database,docker-compose.yml"
+          target: "/opt/swarmops"
+          overwrite: true
+          rm: false
+
+      - name: Build Docker stack & migrate DB snapshot (safe first-run or manual restore)
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.GCP_VM_HOST }}
+          username: ${{ secrets.GCP_VM_USER }}
+          key: ${{ secrets.GCP_SSH_PRIVATE_KEY }}
+          script: |
+            set -euo pipefail
+            cd /opt/swarmops
+
+            # Ensure external persistent PostgreSQL volume exists
+            docker volume inspect incident_db_data >/dev/null 2>&1 || docker volume create incident_db_data
+
+            # Build and start database first so it becomes healthy
+            docker compose up -d --build database
+            echo "Waiting for inc_database healthcheck..."
+            for i in $(seq 1 30); do
+              if docker exec inc_database pg_isready -U postgres -d incident_db >/dev/null 2>&1; then
+                break
+              fi
+              sleep 2
+            done
+
+            # Check whether this is a fresh DB (zero incidents or missing table)
+            INCIDENT_COUNT=$(docker exec inc_database psql -U postgres -d incident_db -tAc "SELECT COUNT(*) FROM incident.incidents;" 2>/dev/null || echo "0")
+            RESTORE_FLAG="${{ github.event.inputs.restore_db || 'false' }}"
+
+            if [ "${INCIDENT_COUNT}" = "0" ] || [ "${RESTORE_FLAG}" = "true" ]; then
+              echo "Restoring full database snapshot into inc_database..."
+              docker cp /opt/swarmops/database/snapshots/incident_db_snapshot.dump inc_database:/tmp/incident_db_snapshot.dump
+              docker exec inc_database pg_restore -U postgres -d incident_db \
+                --clean --if-exists --no-owner --no-privileges /tmp/incident_db_snapshot.dump
+              docker exec inc_database rm -f /tmp/incident_db_snapshot.dump
+            else
+              echo "Skipping snapshot restore (database already contains ${INCIDENT_COUNT} incidents)."
+            fi
+
+            # Build and start backend + frontend
+            docker compose up -d --build backend frontend
+            docker image prune -f
+            docker compose ps
+```
+
+  Why is that `if [ "${INCIDENT_COUNT}" = "0" ] || [ "${RESTORE_FLAG}" = "true" ]` guard critical?
+  - On your **first deploy**, `inc_database` starts empty (`0` rows), so the
+    workflow automatically restores ALL 532 incidents, 540 768d vectors,
+    worknotes, audit trails, and chat conversations from
+    `database/snapshots/incident_db_snapshot.dump`.
+  - On **future `git push` deploys**, you will NOT overwrite new tickets
+    created by hackathon reviewers unless you explicitly trigger `restore_db=true`
+    from GitHub Actions -> **Run workflow**.
+
+
+================================================================================
+PHASE 6 — COMPLETE DATABASE SNAPSHOT MIGRATION (MANUAL ALTERNATIVE & VERIFY)
+================================================================================
+
+Your complete database dump is already saved in:
+  - `database/snapshots/incident_db_snapshot.dump` (4.3 MB, PostgreSQL custom format)
+  - `database/snapshots/incident_db_snapshot.sql`  (11.3 MB, plain SQL script)
+
+It contains ALL existing & newly inserted data:
+  - `incident.incidents`           (532 incidents, created/updated through Dec 6, 2026)
+  - `incident.kb_chunks`           (540 rows with 768-dim pgvector embeddings)
+  - `incident.incident_worknotes`  (46 worknotes)
+  - `incident.incident_audit`      (30 audit records with rollback JSONB snapshots)
+  - `conversation.conversations`   (3 sessions)
+  - `conversation.messages`        (186 voice + text messages)
+  - `identity.users`               (reviewer / demo user accounts)
+
+Option A: Automated via GitHub Actions (Recommended)
+  Handeled automatically on first `git push` by `.github/workflows/deploy.yml`
+  above (as long as `database/snapshots/incident_db_snapshot.dump` is pushed).
+
+Option B: Manual Direct Copy from Laptop to VM (If you keep snapshots out of Git)
+  1. Copy snapshot directly from your Windows laptop to the VM:
+       scp -i "$env:USERPROFILE\.ssh\swarmops_deploy" `
+         "d:\Projects\Hackathons\google_gemini_hackathon\database\snapshots\incident_db_snapshot.dump" `
+         ubuntu@<VM_EXTERNAL_IP>:/tmp/incident_db_snapshot.dump
+  2. SSH to the VM and restore into the running `inc_database` container:
+       docker cp /tmp/incident_db_snapshot.dump inc_database:/tmp/incident_db_snapshot.dump
+       docker exec inc_database pg_restore -U postgres -d incident_db --clean --if-exists --no-owner --no-privileges /tmp/incident_db_snapshot.dump
+       sudo docker exec inc_database rm -f /tmp/incident_db_snapshot.dump
+       rm -f /tmp/incident_db_snapshot.dump
+
+Step 6.1: Verify Full Data Integrity on the VM
+  Run on the VM:
+    docker exec inc_database psql -U postgres -d incident_db -c "
+      SELECT
+        (SELECT COUNT(*) FROM incident.incidents) AS incidents,
+        (SELECT COUNT(*) FROM incident.kb_chunks) AS kb_chunks,
+        (SELECT COUNT(*) FROM incident.incident_worknotes) AS worknotes,
+        (SELECT COUNT(*) FROM incident.incident_audit) AS audits,
+        (SELECT COUNT(*) FROM conversation.conversations) AS conversations,
+        (SELECT COUNT(*) FROM conversation.messages) AS messages;
+    "
+  Expected counts: `532 | 540 | 46 | 30 | 3 | 186`.
+
+
+================================================================================
+PHASE 7 — HTTP PORT 80 vs HTTPS PORT 443 (CRITICAL FOR LIVE VOICE MIC!)
+================================================================================
+
+Your `docker-compose.yml` currently exposes `frontend` on `"80:80"`.
+- HTTP (`http://<VM_EXTERNAL_IP>`) works immediately for login, dashboard CRUD,
+  SQL analytics, pgvector search, and Text Chat (`gemini-3.5-flash`).
+- **CRITICAL BROWSER RULE**: Chrome and Edge BLOCK `navigator.mediaDevices.getUserMedia`
+  and `AudioWorklet` (your Voice Copilot Mic) on plain HTTP public IPs!
+  Microphones only work over `https://...` or `http://localhost`.
+
+Choose ONE of these two ways to use Live Voice (`gemini-3.8-live`) on GCP:
+
+Option A: Zero-Cost HTTPS on Port 443 Using Caddy + `sslip.io` (Public Demo URL)
+  1. Update `docker-compose.yml` frontend port from `"80:80"` to `"127.0.0.1:8080:80"`
+     so Caddy can bind ports `80` and `443` publicly.
+  2. Install Caddy on the GCE VM (one time):
+       sudo apt-get update && sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl
+       curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+       curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
+       sudo apt-get update && sudo apt-get install -y caddy
+  3. Configure `/etc/caddy/Caddyfile` using `terraform output sslip_https_domain`
+     (replace `34-93-xxx-xxx` with your VM static IP using hyphens):
+       34-93-xxx-xxx.sslip.io {
+           reverse_proxy 127.0.0.1:8080
+       }
+  4. Reload Caddy:
+       sudo systemctl reload caddy
+  5. Open `https://34-93-xxx-xxx.sslip.io` in Chrome — Let's Encrypt provisions a
+     free valid HTTPS certificate automatically, and both HTTP/REST and WSS
+     Live Voice Mic work for all hackathon judges!
+
+Option B: Instant Demo Over SSH Tunnel (Keep `"80:80"` Unchanged)
+  If you want to keep `"80:80"` untouched and test Live Voice from your laptop:
+    ssh -i "$env:USERPROFILE\.ssh\swarmops_deploy" -N -L 8080:localhost:80 ubuntu@<VM_EXTERNAL_IP>
+  Then open `http://localhost:8080` in Chrome (`localhost` is trusted for Mic).
+
+34-180-62-68.sslip.io {
+  reverse_proxy 127.0.0.1:8080
+}
+
+
+
+34-180-62-68.sslip.io
+================================================================================
+PHASE 8 — POST-DEPLOY CHECKLIST, MONITORING & COST SAFETY
+================================================================================
+
+Step 8.1: Verify Containers & Backend Logs on the VM
+  docker compose ps
+  docker compose logs -n 50 backend
+  curl -I http://localhost/api/incidents/stats
+
+Step 8.2: End-to-End Hackathon Smoke Test
+  1. Open app URL (`https://<IP>.sslip.io` or `http://localhost:8080` via tunnel).
+  2. Click **Demo Reviewer Login** -> confirm 6-step Guided Tour launches.
+  3. Verify stats show **532** total incidents (updated through Sunday 2026-12-06).
+  4. Search `INC20260465` or click any tile -> verify Worknotes & Audit history.
+  5. Test Text Chat (`gemini-3.5-flash`) + Live Voice (`Alt + M`, `gemini-3.8-live`):
+     - Ask: "How many CI/CD failure incidents do we have?"
+     - Check header **Latency (`XX ms`)**, **Barge-In counter**, and **Grounded
+       Citations (768d pgvector)** cards stay populated.
+
+Step 8.3: Teardown / Pause Costs After Hackathon Judging
+  - To pause compute billing while keeping disk + static IP + DB data intact:
+      gcloud compute instances stop swarm-ops-vm --zone=asia-south1-a
+  - To permanently delete all GCP infrastructure created by Terraform:
+      cd d:\Projects\Hackathons\google_gemini_hackathon\terraform
+      terraform destroy
+    (WARNING: `terraform destroy` deletes the VM and its Docker volume! Always
+    keep your backup snapshot in `database/snapshots/` first.)
+================================================================================

@@ -15,7 +15,6 @@ Everything runs on **Google Cloud Vertex AI (`asia-south1` / Mumbai)** paired wi
 
 ## System Architecture (High-Level Design)
 
-![SwarmOps High-Level System Architecture](docs/system_design.png)
 
 ### How the pieces talk to each other
 1. **Browser (`frontend/`, React 19 + Vite)**: Captures microphone audio at 16kHz PCM16 using an `AudioWorklet` (`voiceAudio.js` + `pcm-processor.js`) and streams binary frames over `/ws/voice`. Incoming 24kHz PCM16 audio plays through an `AudioContext` jitter queue, while JSON frames update transcripts, response latency (`ms`), barge-in counts, pgvector citations, and approval cards in real time.
@@ -27,7 +26,6 @@ Everything runs on **Google Cloud Vertex AI (`asia-south1` / Mumbai)** paired wi
 
 ## Low-Level Design (Audio Pipeline, Governed Tools & Schema)
 
-![SwarmOps Low-Level Design](docs/lld_design.png)
 
 ### Key engineering choices inside the codebase
 - **Zero-latency barge-in (`backend/voice_ws.py` + `frontend/src/utils/voiceAudio.js`)**: Two concurrent async tasks (`browser_to_gemini` and `gemini_to_browser`) keep audio flowing in both directions. When you interrupt mid-sentence, Gemini emits an interruption event and the backend sends `{"type": "clear_audio"}` so the browser flushes its queued speaker buffers right away and increments the live Barge-In counter.
@@ -106,7 +104,7 @@ Infrastructure provisioning and application code delivery are intentionally kept
 - **GitHub Actions** syncs the codebase and `database/snapshots/incident_db_snapshot.dump` to `/opt/swarmops` on push, rebuilds the containers, and safely restores the snapshot on first boot without overwriting tickets created later.
 - **HTTPS (`443`)**: Reverse-proxied in front of Nginx so browsers trust `getUserMedia` and `AudioWorklet` for Live Voice on a public domain.
 
-Full step-by-step setup commands, `.gitignore` notes, and workflow YAML live in [road_map.txt](road_map.txt), and schema/API specs are documented in [project_details.txt](project_details.txt).
+Full step-by-step setup commands, notes, and workflow YAML live in [road_map.txt](road_map.txt), and schema/API specs are documented in [project_details.txt](project_details.txt).
 
 ---
 
