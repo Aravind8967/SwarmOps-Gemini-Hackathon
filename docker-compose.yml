@@ -1,9 +1,10 @@
 services:
-  # Local PostgreSQL 16 + pgvector database (inc_database)
+  # PostgreSQL 16 + pgvector (768d) database
   database:
     build:
       context: ./database
       dockerfile: Dockerfile
+    image: swarmops-database:latest
     container_name: inc_database
     restart: always
     environment:
@@ -19,6 +20,48 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+
+  # FastAPI + Vertex AI (asia-south1) Backend (/api + /ws/voice)
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: swarmops-backend:latest
+    container_name: inc_backend
+    restart: always
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      GOOGLE_GENAI_USE_VERTEXAI: "true"
+      GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-project-f05a094b-17fb-4b57-b4e}
+      GOOGLE_CLOUD_LOCATION: ${GOOGLE_CLOUD_LOCATION:-asia-south1}
+      GEMINI_VOICE_MODEL: ${GEMINI_VOICE_MODEL:-gemini-3.8-live}
+      GEMINI_CHAT_MODEL: ${GEMINI_CHAT_MODEL:-gemini-3.5-flash}
+      GEMINI_EMBED_MODEL: ${GEMINI_EMBED_MODEL:-gemini-embedding-001}
+      EMBED_DIM: "768"
+      DB_HOST: database
+      DB_PORT: "5432"
+      DB_NAME: incident_db
+      DB_USER: postgres
+      DB_PASS: postgres123
+    ports:
+      - "3000:3000"
+    volumes:
+      - ${GCLOUD_ADC_DIR:-${APPDATA:-${HOME}/.config}/gcloud}:/root/.config/gcloud:ro
+
+  # React + Vite Production Build served via Nginx (with /api and /ws proxy)
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: swarmops-frontend:latest
+    container_name: inc_frontend
+    restart: always
+    depends_on:
+      - backend
+    ports:
+      - "8000:80"
 
 volumes:
   incident_db_data:
