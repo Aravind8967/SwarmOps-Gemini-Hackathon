@@ -1,0 +1,17 @@
+# Copy this file to terraform.tfvars before running `terraform apply`
+# Do NOT commit terraform.tfvars to public Git if it contains private IPs or keys.
+
+project_id        = "project-f05a094b-17fb-4b57-b4e"
+region            = "asia-south1"
+zone              = "asia-south1-a"
+instance_name     = "swarm-ops-vm"
+machine_type      = "e2-standard-2"
+boot_disk_size_gb = 40
+ssh_user          = "ubuntu"
+
+# Paste the contents of your public key (e.g. ~/.ssh/swarmops_deploy.pub)
+ssh_public_key = ""
+
+# Restrict SSH (port 22) later if desired, e.g. ["YOUR_HOME_IP/32"]
+# Note: Keep "0.0.0.0/0" while using standard GitHub-hosted Actions runners (dynamic IPs).
+ssh_source_ranges = ["0.0.0.0/0"]
