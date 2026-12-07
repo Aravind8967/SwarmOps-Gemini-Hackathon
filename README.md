@@ -15,6 +15,7 @@ Everything runs on **Google Cloud Vertex AI (`asia-south1` / Mumbai)** paired wi
 
 ## System Architecture (High-Level Design)
 
+![alt text](image/system_design.png)
 
 ### How the pieces talk to each other
 1. **Browser (`frontend/`, React 19 + Vite)**: Captures microphone audio at 16kHz PCM16 using an `AudioWorklet` (`voiceAudio.js` + `pcm-processor.js`) and streams binary frames over `/ws/voice`. Incoming 24kHz PCM16 audio plays through an `AudioContext` jitter queue, while JSON frames update transcripts, response latency (`ms`), barge-in counts, pgvector citations, and approval cards in real time.
@@ -26,6 +27,7 @@ Everything runs on **Google Cloud Vertex AI (`asia-south1` / Mumbai)** paired wi
 
 ## Low-Level Design (Audio Pipeline, Governed Tools & Schema)
 
+![alt text](image/LLD.png)
 
 ### Key engineering choices inside the codebase
 - **Zero-latency barge-in (`backend/voice_ws.py` + `frontend/src/utils/voiceAudio.js`)**: Two concurrent async tasks (`browser_to_gemini` and `gemini_to_browser`) keep audio flowing in both directions. When you interrupt mid-sentence, Gemini emits an interruption event and the backend sends `{"type": "clear_audio"}` so the browser flushes its queued speaker buffers right away and increments the live Barge-In counter.
@@ -130,3 +132,17 @@ Full step-by-step setup commands, notes, and workflow YAML live in [road_map.txt
    ├── snapshots/            # Portable .dump and .sql snapshots with all 532 incidents
    └── Dockerfile
 ```
+
+## Application images
+
+![alt text](image/login.png) 
+
+![alt text](image/home.png) 
+
+![alt text](image/rollback.png)
+
+![alt text](image/human_in_loop.png) 
+
+![alt text](image/hindi_conv.png) 
+
+![alt text](image/citations.png)
